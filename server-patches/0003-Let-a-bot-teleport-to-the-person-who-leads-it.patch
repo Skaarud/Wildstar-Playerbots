@@ -1,7 +1,7 @@
-From f6f6ea49cda044a11048ca09cca95d57e2855c0c Mon Sep 17 00:00:00 2001
+From 2415650d79bc123a99f7e3c23fb67e42ffe9dd78 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Wed, 23 Dec 2026 22:24:51 +0100
-Subject: [PATCH 3/3] Let a bot teleport to the person who leads it
+Subject: [PATCH 3/8] Let a bot teleport to the person who leads it
 
 A bot has no pathfinding and no way between worlds, so one that was invited from elsewhere never reached its
 leader. The intent regroup puts it beside the leader with the server's own teleport: out of combat, once in 30 s,
@@ -12,13 +12,13 @@ leader's group this way.
  .../lib/bezgelor_bots/intents.ex              |  12 ++
  .../lib/bezgelor_bots/regroup.ex              | 104 +++++++++++
  apps/bezgelor_bots/test/bot_link_test.exs     | 161 +++++++++++++++++-
- apps/bezgelor_bots/test/intents_test.exs      |  14 +-
+ apps/bezgelor_bots/test/intents_test.exs      |  15 +-
  .../lib/bezgelor_world/instances.ex           |   5 +-
  .../lib/bezgelor_world/instances/directory.ex |  38 ++++-
  .../test/instances/directory_test.exs         |  28 +++
  docs/design/bot-link.md                       |   4 +
  docs/design/designed-values.md                |   6 +
- 10 files changed, 397 insertions(+), 8 deletions(-)
+ 10 files changed, 398 insertions(+), 8 deletions(-)
  create mode 100644 apps/bezgelor_bots/lib/bezgelor_bots/regroup.ex
 
 diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
@@ -427,7 +427,7 @@ index 9511aa3..d32cfec 100644
    defp go_to(program, bot, guid) do
      Program.tell(program, %{op: "state", bot: bot})
 diff --git a/apps/bezgelor_bots/test/intents_test.exs b/apps/bezgelor_bots/test/intents_test.exs
-index f68c0fe..a9c8772 100644
+index f68c0fe..1474fce 100644
 --- a/apps/bezgelor_bots/test/intents_test.exs
 +++ b/apps/bezgelor_bots/test/intents_test.exs
 @@ -229,6 +229,15 @@ defmodule BezgelorBots.IntentsTest do
@@ -456,12 +456,13 @@ index f68c0fe..a9c8772 100644
  
      fields =
        ~w(pos yaw target slot quest reward index count at text channel to emote name accept as run interrupt
-@@ -281,7 +291,7 @@ defmodule BezgelorBots.IntentsTest do
+@@ -281,7 +291,8 @@ defmodule BezgelorBots.IntentsTest do
  
        result = ask(full, Map.merge(intent, %{"intent" => name, field => value}))
  
 -      assert result == :stop or elem(result, 0) in [:send, :move, :face, :chat, :refuse],
-+      assert result in [:stop, :regroup] or elem(result, 0) in [:send, :move, :face, :chat, :refuse],
++      assert result in [:stop, :regroup] or
++               elem(result, 0) in [:send, :move, :face, :chat, :refuse],
               inspect({name, field, value})
      end
  

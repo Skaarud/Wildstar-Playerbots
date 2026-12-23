@@ -1,0 +1,31 @@
+From 97ef18ad2cc13c1f32e9945a44c2ea36a0a5a6cd Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 22:36:39 +0100
+Subject: [PATCH 6/8] Keep the bots of the shared quest's test awake
+
+The first quest of a test run builds the lookup tables, the zone's tick is late, and bots without people near are
+parked: the bot was then refused the quest.
+---
+ apps/bezgelor_bots/test/bot_link_test.exs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index cc1442d..7cf1e7f 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -486,7 +486,11 @@ defmodule BezgelorBots.BotLinkTest do
+                Enum.find(members, &(&1["character"] == id))
+     end
+ 
+-    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    # Without the throttle: a zone that is busy with its first quest parks the bots in it.
++    @tag bots: [
++           limits: %{logins_per_s: 20, intents_per_s: 100},
++           activity: %{max_hot: 150, max_warm_share: 0.15, min_warm: 20, throttle: false}
++         ]
+     test "a bot takes a quest that its leader shares, and may decline it", %{port: port} do
+       {program, leader, mate} = party(port)
+       # Reporting for Duty, from Commander Durek, who stands near
+-- 
+2.43.0
+

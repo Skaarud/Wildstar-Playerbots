@@ -12,7 +12,7 @@ This package builds a private realm on your PC and runs one Warrior companion th
 | Warrior combat | `warrior.py`, `telegraphs.py` | Rotation, Kick interrupts, walking out of telegraphs. Unit tested; only the basic attacks seen live |
 | Quests | `quests.py`, `questguide.py` | Manual quest commands plus opt-in `autoquest`, `where`, `sync`. Unit tested; not yet played live |
 | Healer | `medic.py` | A Medic brain. Unit tested; not wired into `companion.py`, and it has no heals until the ability bar patch below is on the server |
-| Server patches | `server-patches/*.patch` | Additions to Bezgelor's Bot Link at the pinned commit (ability bar, shared quests, teleport to the leader). Not applied by the setup scripts and not yet run on a live realm |
+| Server patches | `server-patches/*.patch` | Eight additions to Bezgelor's Bot Link, to apply in order with `git am` on the pinned commit: ability bar, shared quests, teleport to the leader, group members' health and position, class resources and interrupt armor, a fix for how a walking bot looks, ready checks and instance portals. They pass the server's own bot tests. Not applied by the setup scripts and not yet run on a live realm; the walking fix has not been seen in a real client |
 
 Run the tests with `python3 -m unittest discover` in this folder (Python 3.10 or newer, standard library only).
 

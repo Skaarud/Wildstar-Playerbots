@@ -1,0 +1,462 @@
+From 95dc7f1fdfc78b1052667cf78616a3895bba906e Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 22:45:08 +0100
+Subject: [PATCH 8/8] Let a bot answer a ready check and go into an instance
+
+The intent ready answers the leader's ready check, once, as the server turns the flags over. interact as portal
+uses an instance's portal, and enter_instance answers the one that asks for the difficulty first.
+---
+ apps/bezgelor_bots/lib/bezgelor_bots/body.ex  |  4 ++
+ .../lib/bezgelor_bots/intents.ex              | 41 +++++++++++++-
+ apps/bezgelor_bots/lib/bezgelor_bots/view.ex  | 31 ++++++++--
+ apps/bezgelor_bots/test/bot_link_test.exs     | 23 ++++++++
+ apps/bezgelor_bots/test/intents_test.exs      | 56 ++++++++++++++++++-
+ apps/bezgelor_bots/test/view_test.exs         | 33 +++++++++++
+ .../lib/bezgelor_protocol/client_messages.ex  | 17 +++++-
+ .../lib/bezgelor_protocol/server_messages.ex  |  9 ++-
+ .../test/server_messages_test.exs             |  6 ++
+ docs/design/bot-link.md                       |  7 ++-
+ 10 files changed, 213 insertions(+), 14 deletions(-)
+
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+index b468e0f..8ce8326 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+@@ -427,6 +427,10 @@ defmodule BezgelorBots.Body do
+         })
+   end
+ 
++  defp told(%{view: %{ready_check: false} = view} = state, :server_group_member_flags_changed, m)
++       when m.character_id == view.character_id,
++       do: answered(state, :ready, true, %{})
++
+   # A further tap of a multi-tap ability and the shot of a charged one are other spells than the one pressed: the
+   # server answers those presses with the start of the spell, without the client's number.
+   defp told(state, :server_spell_start, %{pressed: true, caster_id: caster} = m)
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+index fd40ba7..36391bf 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+@@ -29,6 +29,10 @@ defmodule BezgelorBots.Intents do
+   @bar_slots 0..9
+   @kept_slots [8, 9]
+ 
++  # A group member's flags (BezgelorWorld.Group.Core)
++  @ready 0x0800
++  @has_set_ready 0x4000
++
+   @type result ::
+           {:send, [{atom(), binary()}], keyword()}
+           | {:move, {float(), float(), float()}, keyword()}
+@@ -145,10 +149,32 @@ defmodule BezgelorBots.Intents do
+   # -- people, things and quests -----------------------------------------------------------------------------
+ 
+   defp intent("interact", view, %{"target" => guid} = i, _) do
+-    type = if i["as"] == "vendor", do: 0x31, else: 0x25
++    type =
++      case i["as"] do
++        "vendor" -> 0x31
++        "portal" -> 0x24
++        _ -> 0x25
++      end
++
+     with_unit(view, guid, fn _unit -> send_one(:client_entity_interact, interact(guid, type)) end)
+   end
+ 
++  # The answer to a portal that asked how to enter.
++  defp intent("enter_instance", %{portal: nil}, _i, _), do: refuse(:no_portal)
++
++  defp intent("enter_instance", view, i, _) do
++    case i["difficulty"] || "normal" do
++      "normal" ->
++        send_one(:client_set_instance_settings, instance_settings(view.portal, 0))
++
++      "veteran" ->
++        send_one(:client_set_instance_settings, instance_settings(view.portal, 1))
++
++      _ ->
++        refuse(:invalid, %{field: "difficulty"})
++    end
++  end
++
+   defp intent("activate", view, %{"target" => guid}, cast_id) do
+     with_unit(view, guid, fn unit ->
+       yielding(view, guid, unit, fn ->
+@@ -299,6 +325,19 @@ defmodule BezgelorBots.Intents do
+     end
+   end
+ 
++  # The server turns the flags over, so a ready check is answered once.
++  defp intent("ready", %{group: %{}, ready_check: true} = view, i, _) do
++    flags = get_in(view.group.members, [view.character_id, :flags]) || 0
++    changed = if i["ready"] == false, do: @has_set_ready, else: @has_set_ready + @ready
++
++    {:send,
++     [
++       client_group_set_role: group_set_role(view.group.id, view.character_id, flags, changed)
++     ], await: :ready}
++  end
++
++  defp intent("ready", _view, _i, _), do: refuse(:no_ready_check)
++
+   # Only other bots: a bot does not ask people into its group.
+   defp intent("invite", view, %{"name" => name}, _)
+        when is_binary(name) and byte_size(name) < 100 do
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+index 55e0fe9..e451c1c 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+@@ -30,8 +30,9 @@ defmodule BezgelorBots.View do
+   @type_player 20
+   @type_ghost 23
+ 
+-  # A group member's flag (BezgelorWorld.Group.Core)
++  # A group member's flags (BezgelorWorld.Group.Core)
+   @disconnected 0x0008
++  @has_set_ready 0x4000
+   # The most a member's health can be written as: more of it comes out as this.
+   @half_overflow 4.0
+ 
+@@ -76,7 +77,11 @@ defmodule BezgelorBots.View do
+             loot: %{},
+             vendor: nil,
+             group: nil,
+-            invite: nil
++            invite: nil,
++            # whether the leader asked who is ready, and the bot has not said
++            ready_check: false,
++            # the instance portal that asked how to enter
++            portal: nil
+ 
+   @type t :: %__MODULE__{}
+   @type percept :: [term()]
+@@ -109,8 +114,9 @@ defmodule BezgelorBots.View do
+          loot: %{},
+          vendor: nil,
+          casting: nil,
+-         # An offer stands in the world it was made in.
+-         shared: %{}
++         # An offer stands in the world it was made in, as does a portal.
++         shared: %{},
++         portal: nil
+      }, []}
+   end
+ 
+@@ -407,12 +413,15 @@ defmodule BezgelorBots.View do
+         |> group_changed()
+ 
+   def apply(view, name, _m) when name in [:server_group_remove, :server_group_leave],
+-    do: group_changed(%{view | group: nil})
++    do: group_changed(%{view | group: nil, ready_check: false})
+ 
+   def apply(%{group: %{}} = view, :server_group_promote, m),
+     do: group_changed(put_in(view.group.leader, m.leader_id))
+ 
+   def apply(%{group: %{}} = view, :server_group_member_flags_changed, m) do
++    answered? = m.character_id == view.character_id and (m.flags &&& @has_set_ready) != 0
++    view = if answered?, do: %{view | ready_check: false}, else: view
++
+     update_member(view, m.character_id, fn member ->
+       changed = %{member | flags: m.flags}
+ 
+@@ -447,7 +456,17 @@ defmodule BezgelorBots.View do
+   end
+ 
+   def apply(view, :server_group_send_ready_check, m),
+-    do: {view, [["ready_check", m.character_id]]}
++    do: {%{view | ready_check: true}, [["ready_check", m.character_id]]}
++
++  def apply(view, :server_show_instance_game_mode_dialog, m) do
++    modes =
++      for {bit, name} <- [{1, "normal"}, {2, "veteran"}], (m.difficulties &&& bit) != 0, do: name
++
++    existing = Enum.at(["normal", "veteran"], m.existing)
++
++    {%{view | portal: m.unit_id},
++     [["instance", m.unit_id, %{difficulties: modes, existing: existing}]]}
++  end
+ 
+   def apply(view, _name, _message), do: {view, []}
+ 
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index 2f14bba..d9e0c17 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -548,6 +548,29 @@ defmodule BezgelorBots.BotLinkTest do
+                Enum.find(members, &(&1["character"] == id))
+     end
+ 
++    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    test "a bot says whether it is ready, once for each time its leader asks", %{port: port} do
++      {program, leader, mate} = party(port)
++      id = character_id(leader)
++      {program, result} = ask(program, mate, %{intent: "ready"})
++      assert %{"ok" => false, "reason" => "no_ready_check"} = result
++
++      for answer <- [true, false, true], reduce: program do
++        program ->
++          group = BezgelorWorld.Group.Manager.group_id(id)
++          BezgelorWorld.Group.Manager.request(:ready_check, [id, group, "Ready?"])
++          {program, _} = see(program, mate, &(&1 == ["ready_check", id]))
++          {program, result} = ask(program, mate, %{intent: "ready", ready: answer})
++          assert %{"ok" => true} = result
++          # What the leader's client is told of it
++          flags = :sys.get_state(Body.whereis(id)).view.group.members[character_id(mate)].flags
++          assert Bitwise.band(flags, 0x4800) == if(answer, do: 0x4800, else: 0x4000)
++          {program, result} = ask(program, mate, %{intent: "ready"})
++          assert %{"ok" => false, "reason" => "no_ready_check"} = result
++          program
++      end
++    end
++
+     # Without the throttle: a zone that is busy with its first quest parks the bots in it.
+     @tag bots: [
+            limits: %{logins_per_s: 20, intents_per_s: 100},
+diff --git a/apps/bezgelor_bots/test/intents_test.exs b/apps/bezgelor_bots/test/intents_test.exs
+index 1474fce..2a1bc83 100644
+--- a/apps/bezgelor_bots/test/intents_test.exs
++++ b/apps/bezgelor_bots/test/intents_test.exs
+@@ -238,6 +238,54 @@ defmodule BezgelorBots.IntentsTest do
+     assert {:refuse, :casting, _} = ask(view(%{}, group: group, casting: 5), regroup)
+   end
+ 
++  test "a ready check is answered once, with the flags the server turns over" do
++    alias BezgelorProtocol.Packets.World.ClientGroup
++    group = %{id: 8, leader: 33, members: %{11 => %{flags: 0x10}, 33 => %{flags: 0}}}
++    asked = view(%{}, group: group, ready_check: true)
++
++    for {more, changed} <- [
++          {%{}, 0x4800},
++          {%{"ready" => true}, 0x4800},
++          {%{"ready" => false}, 0x4000}
++        ] do
++      assert {:send, [client_group_set_role: payload], await: :ready} =
++               ask(asked, Map.put(more, "intent", "ready"))
++
++      assert {:ok, %{group_id: 8, target: 11, current_flags: 0x10, changed_flag: ^changed}} =
++               ClientGroup.read(:client_group_set_role, payload)
++    end
++
++    assert {:refuse, :no_ready_check, _} =
++             ask(%{asked | ready_check: false}, %{"intent" => "ready"})
++
++    assert {:refuse, :no_ready_check, _} = ask(%{asked | group: nil}, %{"intent" => "ready"})
++  end
++
++  test "an instance's portal is used as a portal, and answered when it asks" do
++    alias BezgelorProtocol.Packets.World.ClientInstance
++    at_portal = view(%{@foe => unit(kind: "object")})
++
++    portal = BezgelorProtocol.ClientMessages.interact(@foe, 0x24)
++
++    assert {:send, [client_entity_interact: ^portal], []} =
++             ask(at_portal, %{"intent" => "interact", "target" => @foe, "as" => "portal"})
++
++    assert {:refuse, :no_portal, _} = ask(at_portal, %{"intent" => "enter_instance"})
++    asked = %{at_portal | portal: @foe}
++
++    for {more, difficulty} <- [{%{}, 0}, {%{"difficulty" => "veteran"}, 1}] do
++      assert {:send, [client_set_instance_settings: payload], []} =
++               ask(asked, Map.put(more, "intent", "enter_instance"))
++
++      assert {:ok,
++              %{instance_portal_unit_id: @foe, difficulty: ^difficulty, prime_level: 0, rally: 0}} =
++               ClientInstance.read(:client_set_instance_settings, payload)
++    end
++
++    assert {:refuse, :invalid, %{field: "difficulty"}} =
++             ask(asked, %{"intent" => "enter_instance", "difficulty" => "hard"})
++  end
++
+   test "a bot asks only bots into its group" do
+     assert {:refuse, :not_a_bot, _} =
+              ask(view(%{}), %{"intent" => "invite", "name" => "Some Person"})
+@@ -260,12 +308,12 @@ defmodule BezgelorBots.IntentsTest do
+ 
+     names =
+       ~w(move_to stop face target cast attack set_abilities resurrect interact activate accept_quest accept_share turn_in abandon loot buy
+-      sell equip use_item say whisper emote accept_invite invite leave_group regroup
++      sell equip use_item say whisper emote accept_invite invite leave_group regroup ready enter_instance
+       nonsense)
+ 
+     fields =
+       ~w(pos yaw target slot quest reward index count at text channel to emote name accept as run interrupt
+-         slots tiers amps)
++         slots tiers amps ready difficulty)
+ 
+     full =
+       view(%{@foe => unit([])},
+@@ -273,7 +321,9 @@ defmodule BezgelorBots.IntentsTest do
+         invite: 6,
+         group: %{id: 1, leader: 1, members: %{}},
+         quests: %{1 => %{state: 2}},
+-        shared: %{1 => @person}
++        shared: %{1 => @person},
++        portal: @foe,
++        ready_check: true
+       )
+ 
+     for name <- names, value <- junk, field <- fields do
+diff --git a/apps/bezgelor_bots/test/view_test.exs b/apps/bezgelor_bots/test/view_test.exs
+index 851b8f5..29a87c8 100644
+--- a/apps/bezgelor_bots/test/view_test.exs
++++ b/apps/bezgelor_bots/test/view_test.exs
+@@ -188,4 +188,37 @@ defmodule BezgelorBots.ViewTest do
+     assert {view, [["interrupt_armor", 6, -1]]} = hear(view, change.(-1))
+     assert %{interrupt_armor: -1} = View.shown(view.units[6])
+   end
++
++  test "a ready check is open until the bot has answered or left" do
++    check = %W.ServerGroupSendReadyCheck{group_id: 8, invoker: {1, 33}, message: ""}
++    {view, [["ready_check", 33]]} = hear(grouped(), check)
++    assert view.ready_check
++
++    flags = fn id, flags ->
++      %W.ServerGroupMemberFlagsChanged{group_id: 8, target: {1, id}, flags: flags}
++    end
++
++    # Another's answer, and the bot's own flags without one
++    {view, []} = hear(view, flags.(33, 0x4800))
++    {view, []} = hear(view, flags.(11, 0x0010))
++    assert view.ready_check
++    {answered, []} = hear(view, flags.(11, 0x4010))
++    refute answered.ready_check
++
++    {left, [["group", nil]]} = hear(view, %W.ServerGroupLeave{group_id: 8, reason: 0})
++    refute left.ready_check
++  end
++
++  test "an instance's portal asks how to enter" do
++    dialog = %W.ServerShowInstanceGameModeDialog{instance_portal_unit_id: 70, difficulty: 3}
++    {view, percepts} = hear(view(), dialog)
++    assert view.portal == 70
++
++    assert percepts == [
++             ["instance", 70, %{difficulties: ["normal", "veteran"], existing: nil}]
++           ]
++
++    assert {_, [["instance", 70, %{difficulties: ["veteran"], existing: "veteran"}]]} =
++             hear(view(), %{dialog | difficulty: 2, existing_difficulty: 1})
++  end
+ end
+diff --git a/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex b/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
+index 775f060..8cd7541 100644
+--- a/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
++++ b/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
+@@ -50,7 +50,7 @@ defmodule BezgelorProtocol.ClientMessages do
+   @doc "ClientPurchaseFlightPath: count u32, then the TaxiRoute ids in travel order (u32 each)."
+   def flight_path(route_ids), do: bits([{length(route_ids), 32} | Enum.map(route_ids, &{&1, 32})])
+ 
+-  @doc "ClientEntityInteract: UnitId u32, InteractionType 7 bits (TalkTo 0x25, Vendor 0x31, FlightPath 0x30)."
++  @doc "ClientEntityInteract: UnitId u32, InteractionType 7 bits (TalkTo 0x25, InstancePortal 0x24, Vendor 0x31, FlightPath 0x30)."
+   def interact(unit, type \\ 0x25),
+     do:
+       PacketWriter.new()
+@@ -356,6 +356,21 @@ defmodule BezgelorProtocol.ClientMessages do
+   @doc "ClientGroupLeave: GroupId u64, disband 1."
+   def group_leave(group_id), do: bits([{group_id, 64}, {0, 1}])
+ 
++  @doc "ClientGroupSetRole: GroupId u64, the member (realm 14, id u64), its flags u32, the flags to turn over u32."
++  def group_set_role(group_id, character_id, flags, changed),
++    do:
++      bits([
++        {group_id, 64},
++        {BezgelorCore.Realm.id(), 14},
++        {character_id, 64},
++        {flags, 32},
++        {changed, 32}
++      ])
++
++  @doc "ClientSetInstanceSettings: InstancePortalUnitId u32, Difficulty 2 (0 normal, 1 veteran), PrimeLevel 8, Rally 11."
++  def instance_settings(portal, difficulty),
++    do: bits([{portal, 32}, {difficulty, 2}, {0, 8}, {0, 11}])
++
+   @doc "Fields written back to back: [{value, bits}]."
+   def bits(fields) do
+     fields
+diff --git a/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex b/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
+index f21da4d..f1f989e 100644
+--- a/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
++++ b/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
+@@ -25,7 +25,7 @@ defmodule BezgelorProtocol.ServerMessages do
+     server_spell_cooldown_start server_vendor_items_updated server_group_invite_received server_group_join
+     server_group_member_add server_group_remove server_group_leave server_group_send_ready_check
+     server_group_promote server_group_member_flags_changed server_group_member_stat_update
+-    server_group_position_update
++    server_group_position_update server_show_instance_game_mode_dialog
+   )a
+ 
+   @names for name <- @decoded,
+@@ -480,6 +480,13 @@ defmodule BezgelorProtocol.ServerMessages do
+     %{group_id: group, world_id: world, members: members}
+   end
+ 
++  # An instance's portal asks how to enter: which difficulties there are (1 normal, 2 veteran, 3 both), and that of
++  # the instance the group already has (2: none).
++  defp message(:server_show_instance_game_mode_dialog, r) do
++    {[unit, difficulties, existing], _} = B.take(r, [32, 2, {:skip, 11}, 2])
++    %{unit_id: unit, difficulties: difficulties, existing: existing}
++  end
++
+   # -- parts ------------------------------------------------------------------------------------------------
+ 
+   defp first(r, field), do: r |> B.read(field) |> elem(0)
+diff --git a/apps/bezgelor_protocol/test/server_messages_test.exs b/apps/bezgelor_protocol/test/server_messages_test.exs
+index 4949416..1201804 100644
+--- a/apps/bezgelor_protocol/test/server_messages_test.exs
++++ b/apps/bezgelor_protocol/test/server_messages_test.exs
+@@ -302,6 +302,12 @@ defmodule BezgelorProtocol.ServerMessagesTest do
+              }
+     end
+ 
++    test "how an instance's portal asks to enter" do
++      dialog = %W.ServerShowInstanceGameModeDialog{instance_portal_unit_id: 70, difficulty: 2, parameters: 0x201}
++      assert written(dialog) == %{unit_id: 70, difficulties: 2, existing: 2}
++      assert %{existing: 1} = written(%{dialog | existing_difficulty: 1})
++    end
++
+     test "a shared quest and who shares it" do
+       assert written(%W.ServerQuestShared{sharer_unit_id: 77, quest_id: 4847}) ==
+                %{sharer_id: 77, quest_id: 4847}
+diff --git a/docs/design/bot-link.md b/docs/design/bot-link.md
+index c63413d..65b7492 100644
+--- a/docs/design/bot-link.md
++++ b/docs/design/bot-link.md
+@@ -136,7 +136,8 @@ Ten wrong tokens in a minute from one address: the address waits a minute.
+ | `attack` | `target` | Select it and start the default attack |
+ | `cast` | `slot`, `target` (none: itself), `release` | `ok` once the cast began. `release: true` lets a charging ability go |
+ | `set_abilities` | `slots`: `{slot: id}` as in `abilities`; `tiers`: `{id: tier}`; `amps`: `[id]` | Put abilities of the `book` on the bar, out of combat. The whole bar: a slot from 0 to 7 left out (or `null`) is emptied; 8 (gadget) and 9 (path) stay unless named. `tiers` and `amps` are optional: a tier not named stays, AMPs are only added. `ok` once the server saved it |
+-| `interact` | `target`, `as: "vendor"` | Talk to it, or open its shop |
++| `interact` | `target`, `as`: `vendor` or `portal` | Talk to it, open its shop, or go through an instance's portal: the bot enters (`world`), or is asked how (`instance`) |
++| `enter_instance` | `difficulty`: `normal` (the default) or `veteran` | The answer to `instance` |
+ | `activate` | `target` | Use an object, a node, a quest thing |
+ | `accept_quest`, `turn_in`, `abandon` | `quest`, `reward`; for a quest an item starts, `at` (the item's place) | `ok` once the server changed the quest |
+ | `accept_share` | `quest`, `accept` (false: decline) | A quest somebody shares with the bot (`quest_shared`); no quest giver is needed. `ok` once the server changed the quest. An offer stands for 5 minutes, in the world it was made in |
+@@ -147,6 +148,7 @@ Ten wrong tokens in a minute from one address: the address waits a minute.
+ | `whisper` | `to`, `text` | Only to somebody who whispered to the bot in the last 10 minutes |
+ | `emote` | `emote`, `target` | |
+ | `accept_invite` | `accept` (false: decline) | |
++| `ready` | `ready` (false: not ready) | The answer to `ready_check`; `ok` once the group has it. One answer for each check |
+ | `invite` | `name` | Another bot only |
+ | `leave_group` | | |
+ | `regroup` | | Teleport to the leader of the group, a person, wherever that is: a couple of metres beside, in the same instance. Out of combat, once in 30 s. `ok` once the move began; `world` follows, or within an open world the bot is in, `pos` of itself. The group's or the leader's own instance is entered as far as it has room and the bot is not saved to another; a tutorial takes a group this way |
+@@ -170,7 +172,7 @@ Refused: `"ok":false` and a `reason`.
+ | `full`, `not_in_group`, `different_saved_instance`, `instance_not_found`, `event_closed`, `pending`, `on_taxi` | `regroup`: the server lets the bot not in where the leader is (`not_in_group`: an instance that is neither the group's nor the leader's, as a match or a house), or not away from where it is |
+ | `starts_quest` | `use_item` on an item that starts a quest (`quest`): accept it with `accept_quest` and the item's `at` |
+ | `not_a_quest_item` | `accept_quest` with an `at` whose item starts no quest |
+-| `casting`, `loading`, `dead`, `not_dead`, `not_in_view`, `too_far`, `empty_slot`, `no_vendor`, `no_such_item`, `no_such_quest`, `quest_not_achieved`, `not_shared`, `no_invitation`, `no_group`, `not_a_bot`, `not_spoken_to`, `channel_off`, `invalid`, `unknown_intent` | |
++| `casting`, `loading`, `dead`, `not_dead`, `not_in_view`, `too_far`, `empty_slot`, `no_vendor`, `no_such_item`, `no_such_quest`, `quest_not_achieved`, `not_shared`, `no_portal`, `no_ready_check`, `no_invitation`, `no_group`, `not_a_bot`, `not_spoken_to`, `channel_off`, `invalid`, `unknown_intent` | |
+ 
+ ## Percepts
+ 
+@@ -196,6 +198,7 @@ in metres, `hp` a share from 0 to 1.
+ | `["invited", name]`, `["group", {leader, members} or null]`, `["ready_check", character]` | `group` comes again when somebody joins, leaves or becomes the leader. `members`: `character`, `name`, `leader`, and what the next two say, null until it is known |
+ | `["member", character, {level, hp, online}]` | Another member of the group, however far away; about once a second at most. `hp` is null when it is not known |
+ | `["member_pos", character, {world, zone, pos}]` | Where another member is, in any world, after it moved; about once a second at most. The latest only, when several waited |
++| `["instance", guid, {difficulties, existing}]` | An instance's portal asks how to enter: answer with `enter_instance`. `existing`: the difficulty of the instance the bot or its group already has, else null |
+ | `["world", id, pos]` | The world the bot is in: first after `attached`, and after each change. Units seen before it are gone; an `enter` for each one in view follows |
+ 
+ Programs must ignore percepts, fields and reasons they do not know: new ones come without a new protocol version.
+-- 
+2.43.0
+

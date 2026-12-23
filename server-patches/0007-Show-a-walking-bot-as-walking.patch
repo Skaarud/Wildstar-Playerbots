@@ -1,0 +1,424 @@
+From 11a9a6453698d4437f6e34de3e1ab4e046933c3e Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 22:40:50 +0100
+Subject: [PATCH 7/8] Show a walking bot as walking
+
+A bot's steps carried its own clock, which began when it entered, while the other clients keep the clock its
+unit was made with: every step lay far in the past and the unit jumped. They also never said that it moves, so
+it had no run. A step now has the unit's clock, a blended position, the move vector and the moving state, as the
+server's creatures have, and every stop ends it, also for a cast or a push.
+---
+ apps/bezgelor_bots/lib/bezgelor_bots/body.ex  |  50 +++++---
+ apps/bezgelor_bots/test/bot_link_test.exs     | 109 +++++++++++++++++-
+ .../lib/bezgelor_protocol/client_messages.ex  |  64 +++++++---
+ .../test/server_messages_test.exs             |  41 ++++++-
+ docs/design/designed-values.md                |   5 +
+ 5 files changed, 230 insertions(+), 39 deletions(-)
+
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+index 0c3bafa..b468e0f 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+@@ -20,6 +20,7 @@ defmodule BezgelorBots.Body do
+   use GenServer, restart: :temporary
+ 
+   alias BezgelorBots.{AbilityResult, CastResult, ChatRules, Config, Intents, Regroup, View}
++  alias BezgelorCore.EntityClock
+   alias BezgelorProtocol.{ClientMessages, Connection, Opcode, ServerMessages}
+ 
+   require Logger
+@@ -67,8 +68,9 @@ defmodule BezgelorBots.Body do
+             waiting_since: nil,
+             flush: nil,
+             in_flight: false,
+-            # the walk: %{to, walk, id}
++            # the walk: %{to, walk, id, token}, and whether the others see the bot walk
+             move: nil,
++            walking: false,
+             # what an intent waits for => its id
+             awaited: %{},
+             cast_id: 0,
+@@ -563,7 +565,7 @@ defmodule BezgelorBots.Body do
+   defp carry_out(state, id, message, {:face, yaw}) do
+     done(message, "sent")
+     state = put_in(state.view.yaw, yaw)
+-    walk(state, state.view.position, if(state.move, do: nil, else: {0.0, 0.0, 0.0}))
++    state = walk(state, state.view.position, if(state.move, do: nil, else: {0.0, 0.0, 0.0}))
+     result(state, id, true, %{state: "sent"})
+   end
+ 
+@@ -646,7 +648,7 @@ defmodule BezgelorBots.Body do
+     Process.send_after(self(), {:step, move.token}, @step_ms)
+ 
+     if view.casting do
+-      state
++      halted(state)
+     else
+       speed = speed(state, move.walk)
+       {x1, y1, z1} = view.position
+@@ -658,11 +660,10 @@ defmodule BezgelorBots.Body do
+       if left <= stride do
+         to = ground(view.world, move.to)
+         state = %{state | view: %{view | position: to, yaw: yaw}, move: nil}
+-        walk(state, to, {0.0, 0.0, 0.0})
++        state = walk(state, to, {0.0, 0.0, 0.0})
+         perceive(state, [["pos", view.guid, View.point(to)], ["arrived", move.id]])
+       else
+         part = stride / left
+-        velocity = {(x2 - x1) / left * speed, 0.0, (z2 - z1) / left * speed}
+ 
+         to =
+           ground(
+@@ -670,8 +671,13 @@ defmodule BezgelorBots.Body do
+             {x1 + (x2 - x1) * part, y1 + (y2 - y1) * part, z1 + (z2 - z1) * part}
+           )
+ 
++        # Up or down as steep as the step; a rise out of line with it is the terrain found, not a climb.
++        rise = (elem(to, 1) - y1) / @step_ms * 1000
++        rise = if abs(rise) <= speed, do: rise, else: 0.0
++        velocity = {(x2 - x1) / left * speed, rise, (z2 - z1) / left * speed}
++
+         state = %{state | view: %{view | position: to, yaw: yaw}}
+-        walk(state, to, velocity)
++        state = walk(state, to, velocity)
+         perceive(state, [["pos", view.guid, View.point(to)]])
+       end
+     end
+@@ -687,13 +693,20 @@ defmodule BezgelorBots.Body do
+     end
+   end
+ 
+-  defp walk(state, position, velocity),
+-    do:
+-      send_client(
+-        state,
+-        :client_entity_command,
+-        ClientMessages.walk(now() - state.started_at, position, velocity, state.view.yaw)
+-      )
++  # On the clock by which the server made the bot's unit for the others: their clients place each step by it.
++  defp walk(state, position, velocity) do
++    message = ClientMessages.walk(EntityClock.now(), position, velocity, state.view.yaw)
++    send_client(state, :client_entity_command, message)
++    if velocity, do: %{state | walking: velocity != {0.0, 0.0, 0.0}}, else: state
++  end
++
++  # Where it is, without a word of the place: the server may just have moved it.
++  defp halted(%{walking: false} = state), do: state
++
++  defp halted(state) do
++    send_client(state, :client_entity_command, ClientMessages.halt(EntityClock.now()))
++    %{state | walking: false}
++  end
+ 
+   defp speed(state, walk?),
+     do: @run_speed * max(state.view.speed, 0.1) * if(walk?, do: @walk_factor, else: 1.0)
+@@ -701,7 +714,16 @@ defmodule BezgelorBots.Body do
+   defp stopped(%{move: nil} = state, _why), do: state
+ 
+   defp stopped(%{move: move} = state, why) do
+-    if why in ["stop", "dead"], do: walk(state, state.view.position, {0.0, 0.0, 0.0})
++    state =
++      case why do
++        why when why in ["stop", "dead"] -> walk(state, state.view.position, {0.0, 0.0, 0.0})
++        "moved" -> halted(state)
++        # The next step shows the new way.
++        "new_move" -> state
++        # Everybody is told of the bot anew.
++        "world_change" -> %{state | walking: false}
++      end
++
+     perceive(%{state | move: nil}, [["stopped", move.id, why]])
+   end
+ 
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index 7cf1e7f..2f14bba 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -4,7 +4,7 @@ defmodule BezgelorBots.BotLinkTest do
+ 
+   alias BezgelorBots.Body
+   alias BezgelorDb.{Authorization, BotTokens, Bots}
+-  alias BezgelorProtocol.{ClientMessages, TcpListener}
++  alias BezgelorProtocol.{ClientMessages, PacketReader, TcpListener}
+   alias BezgelorWorld.Handler.SocialHandler
+   alias BezgelorWorld.Social.Presence
+   alias BezgelorWorld.TestClient
+@@ -446,6 +446,68 @@ defmodule BezgelorBots.BotLinkTest do
+       assert %{"ok" => false, "reason" => "in_combat"} = result
+     end
+ 
++    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    test "a person sees a bot run and stop: on the clock of its unit, step by step", %{port: port} do
++      place = [location_x: 4150.8, location_y: -724.1, location_z: -5382.8]
++      {client, _} = play(place)
++      {program, _} = sign_in(port, person().token)
++      {program, [%{"character" => name}]} = create(program, [@warrior])
++      query = Ecto.Query.from(c in BezgelorDb.Schema.Character, where: c.name == ^name)
++      {1, _} = BezgelorDb.Repo.update_all(query, set: place)
++      {program, [bot]} = attach(program, [name])
++      guid = BezgelorCore.EntityId.player(character_id(bot))
++
++      from = BezgelorCore.EntityClock.now()
++
++      {program, %{"ok" => true}} =
++        ask(program, bot, %{intent: "move_to", pos: [4157.8, -724.1, -5382.8]})
++
++      {program, _} = see(program, bot, &match?(["arrived", _], &1))
++      {client, _} = TestClient.collect(client, 500)
++      till = BezgelorCore.EntityClock.now()
++
++      seen =
++        for {:server_entity_command, <<^guid::little-32, time::little-32, _::binary>> = payload} <-
++              client.inbox,
++            do: {time, commands(payload)}
++
++      {steps, [{_, last}]} = Enum.split(seen, -1)
++      assert length(steps) in 6..9
++      times = Enum.map(seen, &elem(&1, 0))
++      assert times == Enum.sort(times) and hd(times) >= from and List.last(times) <= till
++
++      for {_, step} <- steps do
++        assert %{2 => {_, _, _}, 8 => {vx, _, vz}, 11 => {mx, _, mz}, 14 => {yaw, _, _}} = step
++        assert_in_delta :math.sqrt(vx * vx + vz * vz), 7.0, 0.1
++        assert {mx, mz} == {vx, vz}
++        assert_in_delta yaw, :math.atan2(-vx, -vz), 0.01
++        assert step[24] == 0x102
++      end
++
++      assert %{8 => {+0.0, +0.0, +0.0}, 11 => {+0.0, +0.0, +0.0}, 26 => 0} = last
++      refute Map.has_key?(last, 24)
++
++      # It stands through a cast, wherever that finds it, and then walks on.
++      far = %{intent: "move_to", pos: [4100.0, -724.1, -5382.8]}
++      {program, %{"ok" => true}} = ask(program, bot, far)
++      Process.sleep(400)
++      body = Body.whereis(character_id(bot))
++      :sys.replace_state(body, &put_in(&1.view.casting, 5))
++      {client, _} = TestClient.collect(TestClient.clear(client), 600)
++      assert %{8 => {+0.0, +0.0, +0.0}, 26 => 0} = halt = List.last(walked(client, guid))
++      refute Map.has_key?(halt, 2)
++      :sys.replace_state(body, &put_in(&1.view.casting, nil))
++      {client, _} = TestClient.collect(TestClient.clear(client), 600)
++      assert %{2 => _, 24 => 0x102} = List.last(walked(client, guid))
++
++      # Stopped on the way, it stands there.
++      {program, %{"ok" => true}} = ask(program, bot, %{intent: "stop"})
++      {_, _} = see(program, bot, &match?(["stopped", _, "stop"], &1))
++      {client, _} = TestClient.collect(TestClient.clear(client), 500)
++
++      assert %{2 => _, 8 => {+0.0, +0.0, +0.0}, 26 => 0} = List.last(walked(client, guid))
++    end
++
+     @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
+     test "a bot does not teleport to a bot", %{port: port} do
+       {program, leader, mate} = party(port)
+@@ -791,6 +853,51 @@ defmodule BezgelorBots.BotLinkTest do
+     TestClient.clear(client)
+   end
+ 
++  defp walked(client, guid) do
++    for {:server_entity_command, <<^guid::little-32, _::binary>> = payload} <- client.inbox,
++        do: commands(payload)
++  end
++
++  # The commands of a ServerEntityCommand by their ids, of the kinds a walk has.
++  defp commands(payload) do
++    {:ok, _, r} = PacketReader.read_bits(PacketReader.new(payload), 32)
++    {:ok, _, r} = PacketReader.read_bits(r, 32)
++    {:ok, _, r} = PacketReader.read_bits(r, 2)
++    {:ok, count, r} = PacketReader.read_bits(r, 5)
++
++    {commands, _} =
++      Enum.map_reduce(1..count, r, fn _, r ->
++        {:ok, id, r} = PacketReader.read_bits(r, 5)
++
++        case id do
++          id when id in [2, 14] -> vector(id, r, 32)
++          id when id in [8, 11] -> vector(id, r, 16)
++          24 -> value(id, r, 32)
++          26 -> value(id, r, 1)
++        end
++      end)
++
++    Map.new(commands)
++  end
++
++  defp value(id, r, bits) do
++    {:ok, value, r} = PacketReader.read_bits(r, bits)
++    {{id, value}, r}
++  end
++
++  # Three floats and the blend bit
++  defp vector(id, r, bits) do
++    {values, r} =
++      Enum.map_reduce(1..3, r, fn _, r ->
++        {:ok, value, r} = PacketReader.read_bits(r, bits)
++        <<float::float-size(bits)>> = <<value::size(bits)>>
++        {float, r}
++      end)
++
++    {:ok, _, r} = PacketReader.read_bits(r, 1)
++    {{id, List.to_tuple(values)}, r}
++  end
++
+   # Where the zone instances have a character: its `{world, instance}` and its place.
+   defp whereabouts(character_id) do
+     %{zone_id: world, instance_id: instance} =
+diff --git a/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex b/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
+index 883e202..775f060 100644
+--- a/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
++++ b/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
+@@ -249,35 +249,63 @@ defmodule BezgelorProtocol.ClientMessages do
+   @doc "The network layer's ping: one byte below 20, answered with the same."
+   def ping(sequence), do: <<rem(sequence, 20)>>
+ 
++  # StateFlags (NexusForever): Move 0x02, with it a client animates the unit; and 0x100, which it derives by itself in
++  # Walk mode: on the ground (BezgelorProtocol.CreatureMovement).
++  @moving 0x0102
++
+   @doc """
+-  ClientEntityCommand for a walking player: the position and, when given, the velocity (3 half floats, 0 to
+-  stop) and the facing.
++  ClientEntityCommand for a walking player, which the other clients get as it is: the position and, when given, the
++  velocity in m/s ({0.0, 0.0, 0.0}: it stands) and the facing.
++
++  `time` is the unit's clock, which its ServerEntityCreate set (`BezgelorCore.EntityClock`): by another a client
++  takes the way for one long done, and the unit jumps. The velocity comes with what makes the legs move: the move
++  vector and the state.
+   """
+   def walk(time, position, velocity \\ nil, yaw \\ nil) do
+-    commands =
+-      [{2, position}] ++
+-        if(velocity, do: [{8, velocity}], else: []) ++
+-        if(yaw, do: [{14, {yaw, 0.0, 0.0}}], else: [])
++    turn = if yaw, do: [{:set_rotation, {yaw, 0.0, 0.0}}], else: []
++    motion = if velocity, do: motion(velocity), else: []
++    entity_command(time, [{:set_position, position} | motion] ++ turn)
++  end
++
++  @doc "ClientEntityCommand for a player that stands where the server has put it: only that it no longer walks."
++  def halt(time), do: entity_command(time, motion({0.0, 0.0, 0.0}))
+ 
++  defp motion({x, y, z} = velocity) do
++    state = if x == 0 and y == 0 and z == 0, do: :set_state_default, else: {:set_state, @moving}
++    [{:set_velocity, velocity}, {:set_move, velocity}, state]
++  end
++
++  # Time u32, the number of commands u32, then each: its id in 5 bits and its model.
++  defp entity_command(time, commands) do
+     writer =
+       PacketWriter.new()
+       |> PacketWriter.write_bits(rem(time, 0x1_0000_0000), 32)
+       |> PacketWriter.write_uint32(length(commands))
+ 
+-    commands
+-    |> Enum.reduce(writer, fn {id, {x, y, z}}, w ->
+-      w = PacketWriter.write_bits(w, id, 5)
+-      vector = {x / 1, y / 1, z / 1}
++    commands |> Enum.reduce(writer, &command/2) |> PacketWriter.to_binary()
++  end
+ 
+-      w =
+-        if id == 8,
+-          do: PacketWriter.write_packed_vector3(w, vector),
+-          else: PacketWriter.write_vector3(w, vector)
++  # The last bit is Blend: from place to place smoothly.
++  defp command({:set_position, at}, w), do: w |> vector(2, at) |> PacketWriter.write_bits(1, 1)
++  defp command({:set_velocity, v}, w), do: w |> packed(8, v) |> PacketWriter.write_bits(0, 1)
++  defp command({:set_move, v}, w), do: w |> packed(11, v) |> PacketWriter.write_bits(0, 1)
++  defp command({:set_rotation, r}, w), do: w |> vector(14, r) |> PacketWriter.write_bits(0, 1)
+ 
+-      PacketWriter.write_bits(w, 0, 1)
+-    end)
+-    |> PacketWriter.to_binary()
+-  end
++  defp command({:set_state, state}, w),
++    do: w |> PacketWriter.write_bits(24, 5) |> PacketWriter.write_bits(state, 32)
++
++  # Its bit is Strafe.
++  defp command(:set_state_default, w),
++    do: w |> PacketWriter.write_bits(26, 5) |> PacketWriter.write_bits(0, 1)
++
++  defp vector(w, id, {x, y, z}),
++    do: w |> PacketWriter.write_bits(id, 5) |> PacketWriter.write_vector3({x / 1, y / 1, z / 1})
++
++  defp packed(w, id, {x, y, z}),
++    do:
++      w
++      |> PacketWriter.write_bits(id, 5)
++      |> PacketWriter.write_packed_vector3({x / 1, y / 1, z / 1})
+ 
+   @doc "ClientChat: channel 14 bits (4 Say, 7 Party), chat id u64, text, no formats, message id u16."
+   def chat(channel, text) do
+diff --git a/apps/bezgelor_protocol/test/server_messages_test.exs b/apps/bezgelor_protocol/test/server_messages_test.exs
+index 5acced5..4949416 100644
+--- a/apps/bezgelor_protocol/test/server_messages_test.exs
++++ b/apps/bezgelor_protocol/test/server_messages_test.exs
+@@ -392,13 +392,42 @@ defmodule BezgelorProtocol.ServerMessagesTest do
+     end
+   end
+ 
+-  test "a walking client's message reads back as the server reads it" do
+-    payload = ClientMessages.walk(1234, {1.0, 2.0, 3.0}, {7.0, 0.0, 0.0}, 0.5)
+-    {[time, 3], r} = BitStream.take(BitStream.new(payload), [32, 32])
+-    assert time == 1234
++  describe "a walking client's message" do
++    @step [5, :vector, :flag]
++    @motion [5, :half_vector, :flag, 5, :half_vector, :flag]
++    # The time, the number of commands and what they hold; `fields` are all there is but padding.
++    defp commands(payload, fields) do
++      {:ok, %{complete: true}} = BezgelorProtocol.Packets.World.ClientEntityCommand.read(payload)
++      {[time, count | values], _} = BitStream.take(BitStream.new(payload), [32, 32 | fields])
++      {time, count, values}
++    end
++
++    test "a step: where, blended, how fast, which way, that it walks on the ground, and the facing" do
++      v = {7.0, 0.5, -1.0}
++      payload = ClientMessages.walk(1234, {1.0, 2.0, 3.0}, v, 0.5)
++
++      assert {1234, 5,
++              [2, {1.0, 2.0, 3.0}, true, 8, ^v, false, 11, ^v, false, 24, 0x102, 14, turn, false]} =
++               commands(payload, @step ++ @motion ++ [5, 32] ++ @step)
++
++      assert turn == {0.5, 0.0, 0.0}
++    end
+ 
+-    assert {[2, {1.0, 2.0, 3.0}, false, 8, {7.0, +0.0, +0.0}, false, 14, {0.5, +0.0, +0.0}], _} =
+-             BitStream.take(r, [5, :vector, :flag, 5, :half_vector, :flag, 5, :vector])
++    test "a stop: no velocity, no move, and the state of a unit at rest" do
++      still = {0.0, 0.0, 0.0}
++      payload = ClientMessages.walk(1234, {1.0, 2.0, 3.0}, still, 0.5)
++
++      assert {1234, 5, [2, _, true, 8, ^still, false, 11, ^still, false, 26, false, 14, _, false]} =
++               commands(payload, @step ++ @motion ++ [5, :flag] ++ @step)
++
++      assert {9, 3, [8, ^still, false, 11, ^still, false, 26, false]} =
++               commands(ClientMessages.halt(9), @motion ++ [5, :flag])
++    end
++
++    test "a turn on the way leaves the walk as it is" do
++      assert {1, 2, [2, _, true, 14, _, false]} =
++               commands(ClientMessages.walk(1, {1.0, 2.0, 3.0}, nil, 0.5), @step ++ @step)
++    end
+   end
+ 
+   test "the stream reads fields of any width across bytes" do
+diff --git a/docs/design/designed-values.md b/docs/design/designed-values.md
+index 35d1aa9..464016d 100644
+--- a/docs/design/designed-values.md
++++ b/docs/design/designed-values.md
+@@ -21856,6 +21856,11 @@ Player bots ([bot-link.md](bot-link.md)). All of these are our choice, to tune o
+ - **Without its program a bot stands for 60 s, then logs out.** Long enough to restart a program. Status: designed.
+ - **A bot moves 7 m/s, a step each 125 ms, up to 200 m in one request, and follows the terrain where it is within 3 m of
+   the straight line.** Basis: the stock client's movement packets. Where: `BezgelorBots.Body`. Status: designed.
++- **What the others see of a bot's walk:** each step has the unit's own clock (`BezgelorCore.EntityClock`), a blended
++  position, the velocity, the same as move vector, the facing and the state 0x102 (Move, on the ground); a stop has
++  velocity and move 0 and SetStateDefault. Basis: how the server makes creatures walk (`CreatureMovement`), which the
++  client shows walking; no recording of a stock client's running packets is at hand. Where:
++  `BezgelorProtocol.ClientMessages.walk/4`. Status: guess, to be looked at in a client.
+ - **A program that leaves a frame unread for 10 s, or lets 20,000 events wait, is disconnected.** Where:
+   `BezgelorBots.Body`. Status: designed.
+ - **The staff page's runtime graphs keep a sample a minute for 24 hours, in memory.** Enough to see a bad hour; a
+-- 
+2.43.0
+

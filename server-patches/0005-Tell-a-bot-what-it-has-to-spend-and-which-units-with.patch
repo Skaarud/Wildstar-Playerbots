@@ -1,0 +1,300 @@
+From 21b63af38758635d121ec713f6065cd8059d69e0 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 22:28:52 +0100
+Subject: [PATCH 5/8] Tell a bot what it has to spend, and which units
+ withstand an interrupt
+
+A client shows the class's resource, focus, endurance, dash and shield; a bot could only press an ability and
+see it refused. The percept resource gives each with its maximum, also in self. interrupt_armor says how many
+interrupts a unit still withstands, or that it cannot be interrupted.
+---
+ apps/bezgelor_bots/lib/bezgelor_bots/body.ex |  4 +-
+ apps/bezgelor_bots/lib/bezgelor_bots/view.ex | 85 +++++++++++++++++++-
+ apps/bezgelor_bots/test/bot_link_test.exs    |  5 +-
+ apps/bezgelor_bots/test/view_test.exs        | 65 +++++++++++++++
+ docs/design/bot-link.md                      |  4 +-
+ 5 files changed, 157 insertions(+), 6 deletions(-)
+
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+index ab38ae1..0c3bafa 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+@@ -764,11 +764,11 @@ defmodule BezgelorBots.Body do
+       state.subscribed != :all and kind not in state.subscribed ->
+         state
+ 
+-      # A unit's position by its guid, a group member's by its character
++      # A unit's position by its guid, a group member's by its character, a resource by its name
+       kind == "pos" ->
+         put_in(state.positions[Enum.at(percept, 1)], percept)
+ 
+-      kind == "member_pos" ->
++      kind in ["member_pos", "resource"] ->
+         put_in(state.positions[{kind, Enum.at(percept, 1)}], percept)
+ 
+       kind == "leave" ->
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+index 48cc7b0..55e0fe9 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+@@ -19,6 +19,13 @@ defmodule BezgelorBots.View do
+   @level 10
+   @max_health 7
+   @speed 100
++  @interrupt_armor 21
++
++  # What the bot spends: {stat, the property that caps it} (BezgelorWorld.Spell.Vital). The class's own resource has
++  # the slot the client's class bar reads it from: Kinetic Energy, Volatility, Psi and Actuators the first, Suit
++  # Power the third, Spell Power the fourth.
++  @resources %{"focus" => {1, 5}, "endurance" => {2, 9}, "dash" => {9, 38}, "shield" => {20, 41}}
++  @class_slots %{1 => 1, 2 => 1, 3 => 1, 4 => 1, 5 => 3, 7 => 4}
+ 
+   @type_player 20
+   @type_ghost 23
+@@ -41,6 +48,9 @@ defmodule BezgelorBots.View do
+             yaw: 0.0,
+             health: 0,
+             max_health: 0,
++            # name => what it has of a resource, and the most it can have
++            resources: %{},
++            resource_max: %{},
+             level: 1,
+             xp: 0,
+             dead: false,
+@@ -158,6 +168,8 @@ defmodule BezgelorBots.View do
+     case m.stat do
+       @health -> health(view, m.unit_id, trunc(m.value))
+       @level -> level(view, m.unit_id, trunc(m.value))
++      @interrupt_armor -> interrupt_armor(view, m.unit_id, armor(m.value))
++      stat when m.unit_id == view.guid -> resource(view, stat, m.value)
+       _ -> {view, []}
+     end
+   end
+@@ -524,6 +536,7 @@ defmodule BezgelorBots.View do
+       world: view.world,
+       pos: point(view.position),
+       hp: fraction(view.health, view.max_health),
++      resources: resources_shown(view),
+       dead: view.dead
+     }
+   end
+@@ -575,6 +588,7 @@ defmodule BezgelorBots.View do
+       was: m.position,
+       health: trunc(m.stats[@health] || 0),
+       max_health: trunc(m.properties[@max_health] || m.stats[@health] || 0),
++      interrupt_armor: armor(m.stats[@interrupt_armor] || 0),
+       disposition: disposition(view.faction, m.faction),
+       tag_owner: m.tag_owner,
+       target: nil,
+@@ -595,7 +609,7 @@ defmodule BezgelorBots.View do
+ 
+   defp disposition(_own, _other), do: :neutral
+ 
+-  @doc "What a program is told of a unit. `bot` only where it says something."
++  @doc "What a program is told of a unit. `bot` and `interrupt_armor` only where they say something."
+   @spec shown(map()) :: map()
+   def shown(unit) do
+     base = %{
+@@ -609,21 +623,88 @@ defmodule BezgelorBots.View do
+ 
+     base = if unit.creature_id, do: Map.put(base, :id, unit.creature_id), else: base
+ 
++    base =
++      if unit.interrupt_armor != 0,
++        do: Map.put(base, :interrupt_armor, unit.interrupt_armor),
++        else: base
++
+     if unit.kind in ["player", "ghost"],
+       do: Map.merge(base, %{bot: unit.bot, character: unit.character_id}),
+       else: base
+   end
+ 
+   defp own_stats(view, stats, properties) do
++    known = resource_stats(view)
++
+     %{
+       view
+-      | health: trunc(stats[@health] || view.health),
++      | resources:
++          for(
++            {name, {stat, _}} <- known,
++            value = stats[stat],
++            into: view.resources,
++            do: {name, value}
++          ),
++        resource_max:
++          for(
++            {name, {_, property}} <- known,
++            max = properties[property],
++            into: view.resource_max,
++            do: {name, max}
++          ),
++        health: trunc(stats[@health] || view.health),
+         level: trunc(stats[@level] || view.level),
+         max_health: trunc(properties[@max_health] || view.max_health),
+         speed: properties[@speed] || view.speed
+     }
+   end
+ 
++  defp resource_stats(view) do
++    case @class_slots[view.class] do
++      nil -> @resources
++      slot -> Map.put(@resources, "class", {2 + slot, 9 + slot})
++    end
++  end
++
++  defp resource(view, stat, value) do
++    case Enum.find(resource_stats(view), fn {_, {its, _}} -> its == stat end) do
++      {name, _} ->
++        view = put_in(view.resources[name], value)
++        [value, max] = resource_shown(view, name)
++        {view, [["resource", name, value, max]]}
++
++      nil ->
++        {view, []}
++    end
++  end
++
++  # Those the bot can have any of. The server sends one that starts empty only once it changes.
++  defp resources_shown(view),
++    do:
++      for(
++        {name, max} <- view.resource_max,
++        max > 0,
++        into: %{},
++        do: {name, resource_shown(view, name)}
++      )
++
++  defp resource_shown(view, name) do
++    max = view.resource_max[name]
++    [number(view.resources[name] || 0), if(max, do: number(max))]
++  end
++
++  defp interrupt_armor(view, guid, armor) do
++    update_unit(view, guid, fn unit ->
++      {%{unit | interrupt_armor: armor}, [["interrupt_armor", guid, armor]]}
++    end)
++  end
++
++  # The stat is signed; the message is not. Below 0 no interrupt gets through.
++  defp armor(value) do
++    <<signed::signed-32>> = <<trunc(value)::32>>
++    signed
++  end
++
+   defp health(view, guid, health) when guid == view.guid do
+     {%{view | health: health}, [["hp", guid, fraction(health, view.max_health)]]}
+   end
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index c94b469..cc1442d 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -324,10 +324,13 @@ defmodule BezgelorBots.BotLinkTest do
+       {program, [bot]} = attach(program, [name])
+       Program.tell(program, %{op: "state", bot: bot})
+ 
+-      {program, %{"state" => %{"abilities" => %{"0" => a, "1" => b}, "book" => book}}} =
++      {program, %{"state" => %{"abilities" => %{"0" => a, "1" => b}, "book" => book} = state}} =
+         Program.hear(program, "state")
+ 
++      resources = state["self"]["resources"]
++
+       assert a in book and b in book
++      assert %{"class" => [_, 1000.0], "endurance" => [_, 500.0]} = resources
+ 
+       {program, result} = ask(program, bot, %{intent: "set_abilities", slots: %{0 => b, 1 => a}})
+       assert %{"ok" => true} = result
+diff --git a/apps/bezgelor_bots/test/view_test.exs b/apps/bezgelor_bots/test/view_test.exs
+index 1d69450..851b8f5 100644
+--- a/apps/bezgelor_bots/test/view_test.exs
++++ b/apps/bezgelor_bots/test/view_test.exs
+@@ -123,4 +123,69 @@ defmodule BezgelorBots.ViewTest do
+       assert {%{group: nil}, []} = hear(view(), health(33, 300, 400))
+     end
+   end
++
++  describe "what the bot spends" do
++    defp own(class) do
++      {view, []} =
++        hear(view(class: class), %W.ServerEntityPropertiesUpdate{
++          unit_id: @bot,
++          properties: [
++            {9, 500.0, 500.0},
++            {10, 1000.0, 1000.0},
++            {12, 100.0, 100.0},
++            {41, 0.0, 0.0}
++          ]
++        })
++
++      view
++    end
++
++    defp gain(view, stat, value, guid \\ @bot),
++      do: hear(view, %W.ServerEntityStatUpdateFloat{unit_id: guid, stat: stat, value: value})
++
++    test "the class's resource is the one of its class bar" do
++      # Kinetic Energy is the first resource, Suit Power the third
++      assert {view, [["resource", "class", 180.0, 1000.0]]} = gain(own(1), 3, 180.0)
++
++      assert View.self_state(view).resources == %{
++               "class" => [180.0, 1000.0],
++               "endurance" => [0.0, 500.0]
++             }
++
++      assert {_, [["resource", "class", 35.0, 100.0]]} = gain(own(5), 5, 35.0)
++      assert {_, []} = gain(own(5), 3, 35.0)
++    end
++
++    test "the others go by their names, a maximum nobody told is null, another's are not told" do
++      assert {_, [["resource", "endurance", 475.0, 500.0]]} = gain(own(1), 2, 475.0)
++      assert {_, [["resource", "focus", 90.0, nil]]} = gain(own(3), 1, 90.0)
++
++      assert {_, [["resource", "shield", 40.0, +0.0]]} =
++               hear(own(1), %W.ServerEntityStatUpdateInteger{unit_id: @bot, stat: 20, value: 40})
++
++      assert {_, []} = gain(own(1), 3, 180.0, 2)
++    end
++  end
++
++  test "interrupt armor: with the unit where it has some, then each change; below 0 is unbreakable" do
++    unit = fn guid, stats ->
++      %W.ServerEntityCreate{
++        guid: guid,
++        entity_type: 0,
++        creature_id: 1234,
++        stats: stats,
++        faction1: 219
++      }
++    end
++
++    {view, [["enter", 5, plain]]} = hear(view(), unit.(5, [{0, 0, 500}]))
++    refute Map.has_key?(plain, :interrupt_armor)
++    {view, [["enter", 6, armored]]} = hear(view, unit.(6, [{0, 0, 500}, {21, 0, 2}]))
++    assert armored.interrupt_armor == 2
++
++    change = &%W.ServerEntityStatUpdateInteger{unit_id: 6, stat: 21, value: &1}
++    assert {view, [["interrupt_armor", 6, 1]]} = hear(view, change.(1))
++    assert {view, [["interrupt_armor", 6, -1]]} = hear(view, change.(-1))
++    assert %{interrupt_armor: -1} = View.shown(view.units[6])
++  end
+ end
+diff --git a/docs/design/bot-link.md b/docs/design/bot-link.md
+index ed5b4d3..c63413d 100644
+--- a/docs/design/bot-link.md
++++ b/docs/design/bot-link.md
+@@ -179,9 +179,11 @@ in metres, `hp` a share from 0 to 1.
+ 
+ | Percept | |
+ |---|---|
+-| `["enter", guid, unit]`, `["leave", guid]` | `unit`: `kind` (`creature`, `player`, `node`, `object`, `loot`, `ghost`), `name`, `level`, `pos`, `hp`, `stance` (`hostile`, `neutral`, `friendly`), `id` (a creature's), `bot` and `character` (a player's) |
++| `["enter", guid, unit]`, `["leave", guid]` | `unit`: `kind` (`creature`, `player`, `node`, `object`, `loot`, `ghost`), `name`, `level`, `pos`, `hp`, `stance` (`hostile`, `neutral`, `friendly`), `id` (a creature's), `bot` and `character` (a player's), `interrupt_armor` (when it has some) |
+ | `["pos", guid, [x,y,z]]` | The latest only, when several waited |
+ | `["hp", guid, share]`, `["level", guid, n]`, `["dead", guid, bool]`, `["combat", guid, bool]`, `["target", guid, guid]` | |
++| `["interrupt_armor", guid, n]` | How many interrupts the unit still withstands; -1: it cannot be interrupted |
++| `["resource", name, value, max]` | The bot's own, in points: `focus`, `endurance`, `dash`, `shield`, and `class`: the resource of its class (Kinetic Energy, Volatility, Psi Points, Actuators, Suit Power, Spell Power). The latest only, when several waited. `self` in `attached` and `state` has all under `resources`: `{name: [value, max]}` |
+ | `["cast_start", caster, {cast, spell, target, telegraphs}]`, `["cast_end", cast]` | `telegraphs`: what is drawn on the ground |
+ | `["damage", guid, {amount, by, killed, ...}]`, `["heal", guid, {amount, by, spell}]` | |
+ | `["cooldown", spell, ms]`, `["abilities", {slot: id}]` | An ability learned later comes as an `item` with an `at` of `[4, ...]` |
+-- 
+2.43.0
+

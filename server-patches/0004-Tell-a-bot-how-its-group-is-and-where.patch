@@ -1,0 +1,442 @@
+From c4315030cfbbfe2fd4ebf8f4bbb25da034a0194b Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 22:26:50 +0100
+Subject: [PATCH 4/8] Tell a bot how its group is and where
+
+A bot lost its leader as soon as it was out of view, though a client is told each member's health and place
+wherever they are. The percepts member and member_pos pass that on, also in state. A new leader is told with
+group, and a player's unit names its character, so that a program can tell which member it is.
+---
+ apps/bezgelor_bots/lib/bezgelor_bots/body.ex  |  6 +-
+ apps/bezgelor_bots/lib/bezgelor_bots/view.ex  | 76 +++++++++++++++-
+ apps/bezgelor_bots/test/bot_link_test.exs     | 28 ++++++
+ apps/bezgelor_bots/test/view_test.exs         | 87 +++++++++++++++++++
+ .../lib/bezgelor_protocol/server_messages.ex  | 43 +++++++++
+ .../test/server_messages_test.exs             | 47 ++++++++++
+ docs/design/bot-link.md                       |  6 +-
+ 7 files changed, 288 insertions(+), 5 deletions(-)
+
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+index 42c371b..ab38ae1 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+@@ -60,7 +60,7 @@ defmodule BezgelorBots.Body do
+             grace: nil,
+             tier: "warm",
+             subscribed: :all,
+-            # percepts that wait, newest first, and the latest positions
++            # percepts that wait, newest first, and those of which only the latest counts
+             events: [],
+             event_count: 0,
+             positions: %{},
+@@ -764,9 +764,13 @@ defmodule BezgelorBots.Body do
+       state.subscribed != :all and kind not in state.subscribed ->
+         state
+ 
++      # A unit's position by its guid, a group member's by its character
+       kind == "pos" ->
+         put_in(state.positions[Enum.at(percept, 1)], percept)
+ 
++      kind == "member_pos" ->
++        put_in(state.positions[{kind, Enum.at(percept, 1)}], percept)
++
+       kind == "leave" ->
+         add(%{state | positions: Map.delete(state.positions, Enum.at(percept, 1))}, percept)
+ 
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+index 8337a26..48cc7b0 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+@@ -7,6 +7,7 @@ defmodule BezgelorBots.View do
+   A unit's name, level and whether it can be fought come from the client's own tables, as in the real client.
+   """
+ 
++  import Bitwise
+   import Kernel, except: [apply: 3]
+ 
+   alias BezgelorBots.Roster
+@@ -22,6 +23,11 @@ defmodule BezgelorBots.View do
+   @type_player 20
+   @type_ghost 23
+ 
++  # A group member's flag (BezgelorWorld.Group.Core)
++  @disconnected 0x0008
++  # The most a member's health can be written as: more of it comes out as this.
++  @half_overflow 4.0
++
+   # How many casts it remembers the caster of; a hit follows its cast within seconds.
+   @casts 64
+ 
+@@ -391,6 +397,43 @@ defmodule BezgelorBots.View do
+   def apply(view, name, _m) when name in [:server_group_remove, :server_group_leave],
+     do: group_changed(%{view | group: nil})
+ 
++  def apply(%{group: %{}} = view, :server_group_promote, m),
++    do: group_changed(put_in(view.group.leader, m.leader_id))
++
++  def apply(%{group: %{}} = view, :server_group_member_flags_changed, m) do
++    update_member(view, m.character_id, fn member ->
++      changed = %{member | flags: m.flags}
++
++      if online?(member) != online?(changed) and m.character_id != view.character_id,
++        do: {changed, [["member", m.character_id, member_shown(changed)]]},
++        else: {changed, []}
++    end)
++  end
++
++  def apply(%{group: %{}} = view, :server_group_member_stat_update, m) do
++    update_member(view, m.character_id, fn member ->
++      member = Map.merge(member, Map.take(m, [:level, :health, :max_health]))
++      {member, [["member", m.character_id, member_shown(member)]]}
++    end)
++  end
++
++  # The group's positions come wherever its members are; the bot knows its own better.
++  def apply(%{group: %{}} = view, :server_group_position_update, m) do
++    others = Enum.reject(m.members, &(&1.character_id == view.character_id))
++
++    Enum.reduce(others, {view, []}, fn at, {view, percepts} ->
++      {view, more} =
++        update_member(view, at.character_id, fn member ->
++          member =
++            Map.merge(member, %{world: m.world_id, zone: at.zone_id, position: at.position})
++
++          {member, [["member_pos", at.character_id, place(member)]]}
++        end)
++
++      {view, percepts ++ more}
++    end)
++  end
++
+   def apply(view, :server_group_send_ready_check, m),
+     do: {view, [["ready_check", m.character_id]]}
+ 
+@@ -565,7 +608,10 @@ defmodule BezgelorBots.View do
+     }
+ 
+     base = if unit.creature_id, do: Map.put(base, :id, unit.creature_id), else: base
+-    if unit.kind in ["player", "ghost"], do: Map.put(base, :bot, unit.bot), else: base
++
++    if unit.kind in ["player", "ghost"],
++      do: Map.merge(base, %{bot: unit.bot, character: unit.character_id}),
++      else: base
+   end
+ 
+   defp own_stats(view, stats, properties) do
+@@ -654,8 +700,34 @@ defmodule BezgelorBots.View do
+       members:
+         for(
+           {id, m} <- group.members,
+-          do: %{character: id, name: m.name, level: m.level, leader: id == group.leader}
++          do:
++            %{character: id, name: m.name, leader: id == group.leader}
++            |> Map.merge(member_shown(m))
++            |> Map.merge(place(m))
+         )
+     }
+   end
++
++  defp update_member(view, id, fun) do
++    case view.group.members do
++      %{^id => member} ->
++        {member, percepts} = fun.(member)
++        {put_in(view.group.members[id], member), percepts}
++
++      _ ->
++        {view, []}
++    end
++  end
++
++  defp member_shown(m), do: %{level: m.level, hp: member_hp(m), online: online?(m)}
++
++  # Until the server told it, and where it does not fit the message, nobody knows.
++  defp member_hp(%{health: health, max_health: max}) when max > @half_overflow and health <= max,
++    do: fraction(health, max)
++
++  defp member_hp(_member), do: nil
++
++  defp online?(member), do: (member.flags &&& @disconnected) == 0
++
++  defp place(m), do: %{world: m[:world], zone: m[:zone], pos: point(m[:position])}
+ end
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index d32cfec..c94b469 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -455,6 +455,34 @@ defmodule BezgelorBots.BotLinkTest do
+       end
+     end
+ 
++    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    test "a bot is told how its leader is and where it goes, in view or not", %{port: port} do
++      {program, leader, mate} = party(port)
++      id = character_id(leader)
++      Program.tell(program, %{op: "state", bot: leader})
++      {program, %{"state" => %{"self" => self}}} = Program.hear(program, "state")
++      [x, y, z] = self["pos"]
++      {program, _} = ask(program, leader, %{intent: "move_to", pos: [x + 5.0, y, z]})
++
++      there = &match?(["member_pos", ^id, %{"pos" => [at | _]}] when abs(at - x - 5.0) < 0.1, &1)
++      {program, ["member_pos", _, place]} = see(program, mate, there)
++      assert %{"world" => 426, "zone" => zone} = place
++      assert is_integer(zone)
++
++      guid = self["guid"]
++      :ok = BezgelorWorld.Zone.Instance.update_entity({426, 1}, guid, &%{&1 | health: 1})
++      {program, _} = see(program, mate, &match?(["member", ^id, %{"hp" => hp}] when hp < 0.1, &1))
++
++      Program.tell(program, %{op: "state", bot: mate, ref: 5})
++      {_, %{"state" => state}} = Program.hear(program, "state", &(&1["ref"] == 5))
++      # The unit in view and the member are the same person.
++      assert Enum.any?(state["units"], &(&1["guid"] == guid and &1["character"] == id))
++      assert %{"leader" => ^id, "members" => members} = state["group"]
++
++      assert %{"world" => 426, "pos" => [_, _, _], "level" => 3, "online" => true} =
++               Enum.find(members, &(&1["character"] == id))
++    end
++
+     @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
+     test "a bot takes a quest that its leader shares, and may decline it", %{port: port} do
+       {program, leader, mate} = party(port)
+diff --git a/apps/bezgelor_bots/test/view_test.exs b/apps/bezgelor_bots/test/view_test.exs
+index 3e08e82..1d69450 100644
+--- a/apps/bezgelor_bots/test/view_test.exs
++++ b/apps/bezgelor_bots/test/view_test.exs
+@@ -36,4 +36,91 @@ defmodule BezgelorBots.ViewTest do
+ 
+     assert elsewhere.shared == %{}
+   end
++
++  describe "the group" do
++    defp grouped do
++      member = fn id, name ->
++        %{
++          identity: {1, id},
++          flags: 0,
++          index: id,
++          character: %{name: name, class: 1, race: 3, level: 12, faction: 167}
++        }
++      end
++
++      group = %{
++        id: 8,
++        flags: 0,
++        members: [member.(11, "Bot"), member.(33, "Leader")],
++        max_size: 5,
++        loot_rule: 0,
++        loot_rule_threshold: 0,
++        loot_threshold: 0,
++        harvest_rule: 0,
++        leader: {1, 33}
++      }
++
++      {view, _} = hear(view(), %W.ServerGroupJoin{target: {1, 11}, group: group})
++      view
++    end
++
++    defp health(id, health, max),
++      do: %W.ServerGroupMemberStatUpdate{
++        group_id: 8,
++        target: {1, id},
++        character: %{level: 13, health: health, health_max: max}
++      }
++
++    defp leader(view),
++      do: Enum.find(View.state(view).group.members, &(&1.character == 33))
++
++    test "a member's health and place are told without the member in view" do
++      view = grouped()
++      assert view.units == %{}
++      assert %{hp: nil, pos: nil, world: nil, online: true, level: 12} = leader(view)
++
++      {view, percepts} = hear(view, health(33, 300, 400))
++      assert percepts == [["member", 33, %{level: 13, hp: 0.75, online: true}]]
++
++      at = fn id, x ->
++        %{identity: {1, id}, position: {x, 2.0, 3.0}, world_zone_id: 647, flags: 0}
++      end
++
++      {view, percepts} =
++        hear(view, %W.ServerGroupPositionUpdate{
++          group_id: 8,
++          world_id: 51,
++          updates: [at.(11, 1.0), at.(33, 900.0), at.(44, 5.0)]
++        })
++
++      # Not the bot itself, nor somebody it does not know of
++      assert percepts == [["member_pos", 33, %{world: 51, zone: 647, pos: [900.0, 2.0, 3.0]}]]
++
++      assert %{hp: 0.75, pos: [900.0, 2.0, 3.0], world: 51, zone: 647, level: 13, leader: true} =
++               leader(view)
++    end
++
++    test "health that does not fit the message is unknown, not a wrong share" do
++      {_, [["member", 33, %{hp: nil}]]} = hear(grouped(), health(33, 50_000, 70_000))
++      {_, [["member", 33, %{hp: nil}]]} = hear(grouped(), health(33, 70_000, 70_000))
++      {_, [["member", 33, %{hp: +0.0}]]} = hear(grouped(), health(33, 0, 60_000))
++    end
++
++    test "a new leader and a member that drops are told" do
++      {view, [["group", %{leader: 11}]]} =
++        hear(grouped(), %W.ServerGroupPromote{group_id: 8, leader_index: 1, leader: {1, 11}})
++
++      assert %{leader: false} = leader(view)
++
++      flags = &%W.ServerGroupMemberFlagsChanged{group_id: 8, target: {1, 33}, flags: &1}
++      {view, percepts} = hear(view, flags.(0x0008))
++      assert [["member", 33, %{online: false}]] = percepts
++      assert {view, []} = hear(view, flags.(0x0018))
++      assert {_, [["member", 33, %{online: true}]]} = hear(view, flags.(0))
++    end
++
++    test "news of a group the bot has left says nothing" do
++      assert {%{group: nil}, []} = hear(view(), health(33, 300, 400))
++    end
++  end
+ end
+diff --git a/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex b/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
+index 8a8698a..f21da4d 100644
+--- a/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
++++ b/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
+@@ -24,6 +24,8 @@ defmodule BezgelorProtocol.ServerMessages do
+     server_item_move server_item_swap server_item_stack_count_update server_generic_error server_resurrection_show
+     server_spell_cooldown_start server_vendor_items_updated server_group_invite_received server_group_join
+     server_group_member_add server_group_remove server_group_leave server_group_send_ready_check
++    server_group_promote server_group_member_flags_changed server_group_member_stat_update
++    server_group_position_update
+   )a
+ 
+   @names for name <- @decoded,
+@@ -437,6 +439,47 @@ defmodule BezgelorProtocol.ServerMessages do
+     %{group_id: group, character_id: character}
+   end
+ 
++  defp message(:server_group_promote, r) do
++    {[group, leader], _} = B.take(r, [64, {:skip, 32 + 14}, 64])
++    %{group_id: group, leader_id: leader}
++  end
++
++  defp message(:server_group_member_flags_changed, r) do
++    {[group, character, flags], _} = B.take(r, [64, {:skip, 32 + 14}, 64, 32])
++    %{group_id: group, character_id: character, flags: flags}
++  end
++
++  # The level and the health; the other vitals the server leaves at 0.
++  defp message(:server_group_member_stat_update, r) do
++    {[group, character, level, health, max_health], _} =
++      B.take(r, [64, {:skip, 14}, 64, 7, {:skip, 7 + 17 + 16 + 5 * (16 + 8)}, :half, :half])
++
++    %{
++      group_id: group,
++      character_id: character,
++      level: level,
++      health: health,
++      max_health: max_health
++    }
++  end
++
++  # All the members, then all the positions, then all the zones.
++  defp message(:server_group_position_update, r) do
++    {[group, world, count], r} = B.take(r, [64, 15, 32])
++
++    {ids, r} =
++      B.many(r, count, fn r -> with {[id], r} <- B.take(r, [{:skip, 14}, 64]), do: {id, r} end)
++
++    {positions, r} = B.many(r, count, &B.read(&1, :vector))
++    {zones, _} = B.many(r, count, &B.read(&1, 32))
++
++    members =
++      for {id, position, zone} <- Enum.zip([ids, positions, zones]),
++          do: %{character_id: id, position: position, zone_id: zone}
++
++    %{group_id: group, world_id: world, members: members}
++  end
++
+   # -- parts ------------------------------------------------------------------------------------------------
+ 
+   defp first(r, field), do: r |> B.read(field) |> elem(0)
+diff --git a/apps/bezgelor_protocol/test/server_messages_test.exs b/apps/bezgelor_protocol/test/server_messages_test.exs
+index ae4fa81..5acced5 100644
+--- a/apps/bezgelor_protocol/test/server_messages_test.exs
++++ b/apps/bezgelor_protocol/test/server_messages_test.exs
+@@ -260,6 +260,53 @@ defmodule BezgelorProtocol.ServerMessagesTest do
+       assert %{character_id: 2} = written(%W.ServerGroupRemove{group_id: 8, target: {1, 2}})
+     end
+ 
++    test "a group: its leader, a member's flags, health and place" do
++      assert written(%W.ServerGroupPromote{group_id: 8, leader_index: 2, leader: {1, 9}}) ==
++               %{group_id: 8, leader_id: 9}
++
++      assert written(%W.ServerGroupMemberFlagsChanged{
++               group_id: 8,
++               member_index: 2,
++               target: {1, 9},
++               flags: 0x4018
++             }) == %{group_id: 8, character_id: 9, flags: 0x4018}
++
++      assert written(%W.ServerGroupMemberStatUpdate{
++               group_id: 8,
++               target: {1, 9},
++               character: %{
++                 level: 12,
++                 effective_level: 7,
++                 group_member_id: 3,
++                 health: 750,
++                 health_max: 1500,
++                 shield: 5
++               }
++             }) == %{group_id: 8, character_id: 9, level: 12, health: 750.0, max_health: 1500.0}
++
++      at = fn id, x, zone ->
++        %{identity: {1, id}, position: {x, 2.0, -3.5}, world_zone_id: zone, flags: 2}
++      end
++
++      assert written(%W.ServerGroupPositionUpdate{
++               group_id: 8,
++               world_id: 426,
++               updates: [at.(9, 1.5, 647), at.(10, 2.5, 648)]
++             }) == %{
++               group_id: 8,
++               world_id: 426,
++               members: [
++                 %{character_id: 9, position: {1.5, 2.0, -3.5}, zone_id: 647},
++                 %{character_id: 10, position: {2.5, 2.0, -3.5}, zone_id: 648}
++               ]
++             }
++    end
++
++    test "a shared quest and who shares it" do
++      assert written(%W.ServerQuestShared{sharer_unit_id: 77, quest_id: 4847}) ==
++               %{sharer_id: 77, quest_id: 4847}
++    end
++
+     test "every type of unit the server sends, up to the faction after the model" do
+       passengers = [%{seat_type: 1, seat_position: 0, unit_id: 5}]
+ 
+diff --git a/docs/design/bot-link.md b/docs/design/bot-link.md
+index c185fd3..ed5b4d3 100644
+--- a/docs/design/bot-link.md
++++ b/docs/design/bot-link.md
+@@ -179,7 +179,7 @@ in metres, `hp` a share from 0 to 1.
+ 
+ | Percept | |
+ |---|---|
+-| `["enter", guid, unit]`, `["leave", guid]` | `unit`: `kind` (`creature`, `player`, `node`, `object`, `loot`, `ghost`), `name`, `level`, `pos`, `hp`, `stance` (`hostile`, `neutral`, `friendly`), `id` (a creature's), `bot` (a player's) |
++| `["enter", guid, unit]`, `["leave", guid]` | `unit`: `kind` (`creature`, `player`, `node`, `object`, `loot`, `ghost`), `name`, `level`, `pos`, `hp`, `stance` (`hostile`, `neutral`, `friendly`), `id` (a creature's), `bot` and `character` (a player's) |
+ | `["pos", guid, [x,y,z]]` | The latest only, when several waited |
+ | `["hp", guid, share]`, `["level", guid, n]`, `["dead", guid, bool]`, `["combat", guid, bool]`, `["target", guid, guid]` | |
+ | `["cast_start", caster, {cast, spell, target, telegraphs}]`, `["cast_end", cast]` | `telegraphs`: what is drawn on the ground |
+@@ -191,7 +191,9 @@ in metres, `hp` a share from 0 to 1.
+ | `["loot", guid, items]`, `["looted", guid, item]`, `["item", {item, count, at}]`, `["xp", n]` | An item that starts a quest also has `starts_quest`, the quest's id |
+ | `["vendor", guid, items]`, `["dialog", guid]`, `["refused", code]`, `["resurrect", {cost, wait_ms, wake_here_ms}]` | `refused`: the game's error message number |
+ | `["chat", channel, {from, unit, text}]` | `say`, `yell`, `whisper`, `party` |
+-| `["invited", name]`, `["group", {leader, members} or null]`, `["ready_check", character]` | |
++| `["invited", name]`, `["group", {leader, members} or null]`, `["ready_check", character]` | `group` comes again when somebody joins, leaves or becomes the leader. `members`: `character`, `name`, `leader`, and what the next two say, null until it is known |
++| `["member", character, {level, hp, online}]` | Another member of the group, however far away; about once a second at most. `hp` is null when it is not known |
++| `["member_pos", character, {world, zone, pos}]` | Where another member is, in any world, after it moved; about once a second at most. The latest only, when several waited |
+ | `["world", id, pos]` | The world the bot is in: first after `attached`, and after each change. Units seen before it are gone; an `enter` for each one in view follows |
+ 
+ Programs must ignore percepts, fields and reasons they do not know: new ones come without a new protocol version.
+-- 
+2.43.0
+
