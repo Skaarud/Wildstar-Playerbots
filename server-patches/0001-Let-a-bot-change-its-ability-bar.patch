@@ -1,0 +1,364 @@
+From 21ba64331c78eedeafc58568073de79418d278d4 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 21:56:21 +0100
+Subject: [PATCH 1/3] Let a bot change its ability bar
+
+A bot played with the three abilities its class starts with, whatever it had learned since. The intent
+set_abilities saves the first action set as the client's builder does; the server checks it as it does a
+player's, and a refusal says why. State lists the abilities the bot knows as book.
+---
+ .../lib/bezgelor_bots/ability_result.ex       | 30 ++++++++++
+ apps/bezgelor_bots/lib/bezgelor_bots/body.ex  | 14 ++++-
+ .../lib/bezgelor_bots/intents.ex              | 48 +++++++++++++++-
+ apps/bezgelor_bots/lib/bezgelor_bots/view.ex  |  8 +++
+ apps/bezgelor_bots/test/bot_link_test.exs     | 35 ++++++++++++
+ apps/bezgelor_bots/test/intents_test.exs      | 56 ++++++++++++++++++-
+ docs/design/bot-link.md                       |  6 +-
+ 7 files changed, 190 insertions(+), 7 deletions(-)
+ create mode 100644 apps/bezgelor_bots/lib/bezgelor_bots/ability_result.ex
+
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/ability_result.ex b/apps/bezgelor_bots/lib/bezgelor_bots/ability_result.ex
+new file mode 100644
+index 0000000..7c86c0d
+--- /dev/null
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/ability_result.ex
+@@ -0,0 +1,30 @@
++defmodule BezgelorBots.AbilityResult do
++  @moduledoc """
++  Why the server refused a change of the ability bar, in words a program can act on (docs/design/bot-link.md). The
++  codes are the client's LimitedActionSetResult, as `BezgelorWorld.Ability.Result` gives them in ServerActionSet.
++  """
++
++  @ok 0x01
++
++  @names %{
++    0x02 => "slot_locked",
++    0x03 => "unknown_ability",
++    0x0D => "duplicate",
++    0x0E => "tier_locked",
++    0x12 => "not_allowed",
++    0x1B => "dead",
++    0x1E => "in_combat",
++    0x1F => "no_amp_power",
++    0x20 => "amp_locked",
++    0x21 => "amp_locked",
++    0x22 => "unknown_amp",
++    0x23 => "unknown_amp"
++  }
++
++  @spec ok?(non_neg_integer()) :: boolean()
++  def ok?(code), do: code == @ok
++
++  @doc "The word for a code; `other` for one without its own."
++  @spec name(non_neg_integer()) :: String.t()
++  def name(code), do: Map.get(@names, code, "other")
++end
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+index df60a8b..c3b64d3 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+@@ -19,7 +19,7 @@ defmodule BezgelorBots.Body do
+ 
+   use GenServer, restart: :temporary
+ 
+-  alias BezgelorBots.{CastResult, ChatRules, Config, Intents, View}
++  alias BezgelorBots.{AbilityResult, CastResult, ChatRules, Config, Intents, View}
+   alias BezgelorProtocol.{ClientMessages, Connection, Opcode, ServerMessages}
+ 
+   require Logger
+@@ -396,6 +396,18 @@ defmodule BezgelorBots.Body do
+   defp told(state, :server_quest_state_change, m),
+     do: answered(state, {:quest, m.quest_id}, true, %{})
+ 
++  # The bar as saved, or as it was with the reason. The other action sets are not the bot's.
++  defp told(state, :server_action_set, %{spec: 0, result: code}) do
++    if AbilityResult.ok?(code),
++      do: answered(state, :abilities, true, %{}),
++      else:
++        answered(state, :abilities, false, %{
++          reason: "set_refused",
++          why: AbilityResult.name(code),
++          code: code
++        })
++  end
++
+   # A further tap of a multi-tap ability and the shot of a charged one are other spells than the one pressed: the
+   # server answers those presses with the start of the spell, without the client's number.
+   defp told(state, :server_spell_start, %{pressed: true, caster_id: caster} = m)
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+index 013be9f..2f7853f 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+@@ -25,6 +25,9 @@ defmodule BezgelorBots.Intents do
+   @inventory 1
+   @equipped 0
+   @slots 0..47
++  # The slots an ability can stand in: eight abilities, the gadget and the path ability.
++  @bar_slots 0..9
++  @kept_slots [8, 9]
+ 
+   @type result ::
+           {:send, [{atom(), binary()}], keyword()}
+@@ -116,6 +119,28 @@ defmodule BezgelorBots.Intents do
+       else: refuse(:not_dead)
+   end
+ 
++  # The ability bar (the first action set, as the view keeps). The whole bar is named, as the client's builder saves
++  # it: an ability slot left out is emptied. The gadget and the path slot stay as they are unless named. The server
++  # decides what may stand where (BezgelorWorld.Ability.Loadout).
++  defp intent("set_abilities", view, %{"slots" => slots} = i, _) when is_map(slots) do
++    kept = Map.take(view.abilities, @kept_slots)
++
++    with {:slots, {:ok, slots}} <- {:slots, numbered(slots, @bar_slots, 0..0x3FFFF)},
++         {:tiers, {:ok, tiers}} <- {:tiers, numbered(i["tiers"] || %{}, 1..0x3FFFF, 1..15)},
++         {:tiers, true} <- {:tiers, map_size(tiers) <= 31},
++         {:amps, {:ok, amps}} <- {:amps, amps(i["amps"] || [])} do
++      bar = Map.merge(kept, slots)
++      actions = for slot <- @bar_slots, do: Map.get(bar, slot, 0)
++
++      {:send,
++       [
++         client_request_action_set_changes: action_set_changes(actions, 0, Enum.sort(tiers), amps)
++       ], await: :abilities}
++    else
++      {field, _} -> refuse(:invalid, %{field: to_string(field)})
++    end
++  end
++
+   # -- people, things and quests -----------------------------------------------------------------------------
+ 
+   defp intent("interact", view, %{"target" => guid} = i, _) do
+@@ -266,7 +291,7 @@ defmodule BezgelorBots.Intents do
+     do: send_one(:client_group_leave, group_leave(view.group.id))
+ 
+   defp intent(name, _view, _i, _)
+-       when name in ~w(move_to face target cast attack interact activate accept_quest turn_in
++       when name in ~w(move_to face target cast attack set_abilities interact activate accept_quest turn_in
+                                                   abandon buy sell equip use_item say whisper emote invite),
+        do: refuse(:invalid, %{field: "arguments"})
+ 
+@@ -280,6 +305,27 @@ defmodule BezgelorBots.Intents do
+       {:send, [client_cast_spell: cast_spell(cast_id, index, target, i["release"] != true)],
+        await: {:cast, cast_id}}
+ 
++  # A JSON object with numbers for names: `{"0": 18309}` as %{0 => 18309}. `null` is 0.
++  defp numbered(map, keys, values) when is_map(map) do
++    Enum.reduce_while(map, {:ok, %{}}, fn {key, value}, {:ok, done} ->
++      with {key, ""} <- Integer.parse(key),
++           value when is_integer(value) <- value || 0,
++           true <- key in keys and value in values do
++        {:cont, {:ok, Map.put(done, key, value)}}
++      else
++        _ -> {:halt, :error}
++      end
++    end)
++  end
++
++  defp numbered(_not_a_map, _keys, _values), do: :error
++
++  defp amps(ids) when is_list(ids) do
++    if length(ids) <= 127 and Enum.all?(ids, &(&1 in 1..0xFFFF)), do: {:ok, ids}, else: :error
++  end
++
++  defp amps(_not_a_list), do: :error
++
+   defp send_one(opcode, payload), do: {:send, [{opcode, payload}], []}
+   defp refuse(reason, details \\ %{}), do: {:refuse, reason, details}
+ 
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+index a43b5a5..b494d92 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+@@ -423,6 +423,13 @@ defmodule BezgelorBots.View do
+          do: item.index
+   end
+ 
++  # The abilities the bot knows, by Spell4Base: what may go on its bar, with the class's innate ones and its default
++  # attacks. Mounts, pets and recalls have the places after these (BezgelorProtocol.AbilityPackets).
++  defp book(view) do
++    last = BezgelorProtocol.AbilityPackets.mount_slot_base()
++    Enum.sort(for {_, i} <- view.items, i.location == 4 and i.index < last, do: i.item_id)
++  end
++
+   @doc "The bot's own state, as `state` answers it: what its client holds."
+   @spec state(t()) :: map()
+   def state(view) do
+@@ -446,6 +453,7 @@ defmodule BezgelorBots.View do
+         ),
+       money: Map.new(view.money, fn {id, amount} -> {to_string(id), amount} end),
+       abilities: Map.new(view.abilities, fn {slot, id} -> {to_string(slot), id} end),
++      book: book(view),
+       group: group_state(view),
+       units: for({guid, unit} <- view.units, do: Map.put(shown(unit), :guid, guid))
+     }
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index dbaf50c..b617a1d 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -311,6 +311,41 @@ defmodule BezgelorBots.BotLinkTest do
+       assert {foe_guid, own} in hits
+     end
+ 
++    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    test "a bot puts its abilities elsewhere on its bar; what it may not is refused and changes nothing",
++         %{port: port} do
++      {program, _} = sign_in(port, person().token)
++      {program, [%{"character" => name}]} = create(program, [@warrior])
++      {program, [bot]} = attach(program, [name])
++      Program.tell(program, %{op: "state", bot: bot})
++
++      {program, %{"state" => %{"abilities" => %{"0" => a, "1" => b}, "book" => book}}} =
++        Program.hear(program, "state")
++
++      assert a in book and b in book
++
++      {program, result} = ask(program, bot, %{intent: "set_abilities", slots: %{0 => b, 1 => a}})
++      assert %{"ok" => true} = result
++      {program, _} = Program.see(program, &(&1 == ["abilities", %{"0" => b, "1" => a}]))
++
++      # Level 3 has three slots.
++      for {slots, why} <- [
++            {%{0 => b, 3 => a}, "slot_locked"},
++            {%{0 => b, 1 => b}, "duplicate"},
++            {%{0 => 200_000}, "unknown_ability"}
++          ],
++          reduce: program do
++        program ->
++          {program, result} = ask(program, bot, %{intent: "set_abilities", slots: slots})
++          assert %{"ok" => false, "reason" => "set_refused", "why" => ^why} = result
++          program
++      end
++
++      Program.tell(program, %{op: "state", bot: bot, ref: 5})
++      {_, %{"state" => state}} = Program.hear(program, "state", &(&1["ref"] == 5))
++      assert state["abilities"] == %{"0" => b, "1" => a}
++    end
++
+     test "a whisper its program does not answer gets the server's: this is a bot", %{port: port} do
+       owner = person()
+       {program, _} = sign_in(port, owner.token)
+diff --git a/apps/bezgelor_bots/test/intents_test.exs b/apps/bezgelor_bots/test/intents_test.exs
+index 12781d8..4d6546c 100644
+--- a/apps/bezgelor_bots/test/intents_test.exs
++++ b/apps/bezgelor_bots/test/intents_test.exs
+@@ -160,6 +160,54 @@ defmodule BezgelorBots.IntentsTest do
+     end
+   end
+ 
++  describe "the ability bar" do
++    defp bar(intent, abilities \\ %{0 => 100, 1 => 101, 9 => 900}),
++      do: ask(view(%{}, abilities: abilities), Map.put(intent, "intent", "set_abilities"))
++
++    test "is saved whole: slots left out are emptied, the gadget and the path ability stay" do
++      payload =
++        BezgelorProtocol.ClientMessages.action_set_changes(
++          [101, 0, 102, 0, 0, 0, 0, 0, 0, 900],
++          0,
++          [{101, 2}],
++          [7]
++        )
++
++      assert {:send, [client_request_action_set_changes: ^payload], await: :abilities} =
++               bar(%{
++                 "slots" => %{"0" => 101, "1" => nil, "2" => 102},
++                 "tiers" => %{"101" => 2},
++                 "amps" => [7]
++               })
++
++      emptied =
++        BezgelorProtocol.ClientMessages.action_set_changes(
++          [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++          0,
++          [],
++          []
++        )
++
++      assert {:send, [client_request_action_set_changes: ^emptied], _} =
++               bar(%{"slots" => %{"9" => nil}})
++    end
++
++    test "is refused with the field that cannot be sent" do
++      for {field, intent} <- [
++            {"slots", %{"slots" => %{"10" => 101}}},
++            {"slots", %{"slots" => %{"first" => 101}}},
++            {"slots", %{"slots" => %{"0" => -1}}},
++            {"slots", %{"slots" => %{"0" => "101"}}},
++            {"tiers", %{"slots" => %{}, "tiers" => %{"101" => 0}}},
++            {"tiers", %{"slots" => %{}, "tiers" => Map.new(1..32, &{to_string(&1), 1})}},
++            {"amps", %{"slots" => %{}, "amps" => [0]}},
++            {"arguments", %{"slots" => [101]}}
++          ] do
++        assert {:refuse, :invalid, %{field: ^field}} = bar(intent)
++      end
++    end
++  end
++
+   test "a bot asks only bots into its group" do
+     assert {:refuse, :not_a_bot, _} =
+              ask(view(%{}), %{"intent" => "invite", "name" => "Some Person"})
+@@ -181,11 +229,12 @@ defmodule BezgelorBots.IntentsTest do
+     ]
+ 
+     names =
+-      ~w(move_to stop face target cast attack resurrect interact activate accept_quest turn_in abandon loot buy
++      ~w(move_to stop face target cast attack set_abilities resurrect interact activate accept_quest turn_in abandon loot buy
+       sell equip use_item say whisper emote accept_invite invite leave_group nonsense)
+ 
+     fields =
+-      ~w(pos yaw target slot quest reward index count at text channel to emote name accept as run interrupt)
++      ~w(pos yaw target slot quest reward index count at text channel to emote name accept as run interrupt
++         slots tiers amps)
+ 
+     full =
+       view(%{@foe => unit([])},
+@@ -204,7 +253,8 @@ defmodule BezgelorBots.IntentsTest do
+         "slot" => 0,
+         "text" => "hi",
+         "to" => "A",
+-        "emote" => 1
++        "emote" => 1,
++        "slots" => %{}
+       }
+ 
+       result = ask(full, Map.merge(intent, %{"intent" => name, field => value}))
+diff --git a/docs/design/bot-link.md b/docs/design/bot-link.md
+index 273c3a4..239ca41 100644
+--- a/docs/design/bot-link.md
++++ b/docs/design/bot-link.md
+@@ -92,7 +92,7 @@ without making twice as many bots. For that it names its earlier session in `hel
+ | `attach` | `ref`, `bots`: up to 100 of `{character, level}` | `queued`, then `attached` or `not_attached` for each |
+ | `detach` | `ref`, `bots`: ids | `detaching`, then `detached` for each |
+ | `do` | `bot`, `id`, `intent`, ... | `result` with the same `id` |
+-| `state` | `bot`, `ref` | `state`: everything the bot's client knows |
++| `state` | `bot`, `ref` | `state`: everything the bot's client knows; `book` has the abilities it has learned, `abilities` those on its bar |
+ | `subscribe` | `bot`, `kinds`: percepts wanted (none: all) | |
+ | `trace` | `bot`, `text` (500 characters) | Kept (the latest 50) for the admin page: why the bot does what it does |
+ 
+@@ -135,6 +135,7 @@ Ten wrong tokens in a minute from one address: the address waits a minute.
+ | `target` | `target` (null: none) | |
+ | `attack` | `target` | Select it and start the default attack |
+ | `cast` | `slot`, `target` (none: itself), `release` | `ok` once the cast began. `release: true` lets a charging ability go |
++| `set_abilities` | `slots`: `{slot: id}` as in `abilities`; `tiers`: `{id: tier}`; `amps`: `[id]` | Put abilities of the `book` on the bar, out of combat. The whole bar: a slot from 0 to 7 left out (or `null`) is emptied; 8 (gadget) and 9 (path) stay unless named. `tiers` and `amps` are optional: a tier not named stays, AMPs are only added. `ok` once the server saved it |
+ | `interact` | `target`, `as: "vendor"` | Talk to it, or open its shop |
+ | `activate` | `target` | Use an object, a node, a quest thing |
+ | `accept_quest`, `turn_in`, `abandon` | `quest`, `reward`; for a quest an item starts, `at` (the item's place) | `ok` once the server changed the quest |
+@@ -159,6 +160,7 @@ Refused: `"ok":false` and a `reason`.
+ | `throttled`, `quiet` | Too often; ask again after `retry_ms` |
+ | `parked` | The bot is [parked](#activity): it may only move |
+ | `cast_refused` | The server refused the cast; `why`: `cooldown`, `no_resource`, `no_target`, `no_line_of_sight`, `no_charges`, `prerequisite`, `controlled` (a stun, a root), `moving`, `already_casting`, `unknown_spell`, `cancelled`, `dead`, `other`; `code` is the game's own number |
++| `set_refused` | The server refused the bar, which stays as it was; `why`: `in_combat`, `slot_locked` (the level), `unknown_ability`, `duplicate`, `tier_locked` (the level or the points), `no_amp_power`, `amp_locked`, `unknown_amp`, `not_allowed`, `dead`, `other`; `code` is the game's own number |
+ | `replaced` | A later press took this one's place while both waited for the global cooldown |
+ | `no_answer` | The server said nothing within 3 s, as for a press while an ability charges |
+ | `starts_quest` | `use_item` on an item that starts a quest (`quest`): accept it with `accept_quest` and the item's `at` |
+@@ -177,7 +179,7 @@ in metres, `hp` a share from 0 to 1.
+ | `["hp", guid, share]`, `["level", guid, n]`, `["dead", guid, bool]`, `["combat", guid, bool]`, `["target", guid, guid]` | |
+ | `["cast_start", caster, {cast, spell, target, telegraphs}]`, `["cast_end", cast]` | `telegraphs`: what is drawn on the ground |
+ | `["damage", guid, {amount, by, killed, ...}]`, `["heal", guid, {amount, by, spell}]` | |
+-| `["cooldown", spell, ms]`, `["abilities", {slot: id}]` | |
++| `["cooldown", spell, ms]`, `["abilities", {slot: id}]` | An ability learned later comes as an `item` with an `at` of `[4, ...]` |
+ | `["arrived", id]`, `["stopped", id, why]` | Of the `move_to` with this `id`; `why`: `stop`, `new_move`, `moved`, `dead`, `world_change` |
+ | `["quest", id, state]`, `["objective", quest, index, progress]` | |
+ | `["loot", guid, items]`, `["looted", guid, item]`, `["item", {item, count, at}]`, `["xp", n]` | An item that starts a quest also has `starts_quest`, the quest's id |
+-- 
+2.43.0
+

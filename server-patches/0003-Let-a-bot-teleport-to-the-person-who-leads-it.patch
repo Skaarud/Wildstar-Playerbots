@@ -1,0 +1,639 @@
+From f6f6ea49cda044a11048ca09cca95d57e2855c0c Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 22:24:51 +0100
+Subject: [PATCH 3/3] Let a bot teleport to the person who leads it
+
+A bot has no pathfinding and no way between worlds, so one that was invited from elsewhere never reached its
+leader. The intent regroup puts it beside the leader with the server's own teleport: out of combat, once in 30 s,
+and only into the very instance the leader is in, or not at all. A tutorial, which people enter alone, takes the
+leader's group this way.
+---
+ apps/bezgelor_bots/lib/bezgelor_bots/body.ex  |  33 +++-
+ .../lib/bezgelor_bots/intents.ex              |  12 ++
+ .../lib/bezgelor_bots/regroup.ex              | 104 +++++++++++
+ apps/bezgelor_bots/test/bot_link_test.exs     | 161 +++++++++++++++++-
+ apps/bezgelor_bots/test/intents_test.exs      |  14 +-
+ .../lib/bezgelor_world/instances.ex           |   5 +-
+ .../lib/bezgelor_world/instances/directory.ex |  38 ++++-
+ .../test/instances/directory_test.exs         |  28 +++
+ docs/design/bot-link.md                       |   4 +
+ docs/design/designed-values.md                |   6 +
+ 10 files changed, 397 insertions(+), 8 deletions(-)
+ create mode 100644 apps/bezgelor_bots/lib/bezgelor_bots/regroup.ex
+
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+index c3b64d3..42c371b 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/body.ex
+@@ -19,7 +19,7 @@ defmodule BezgelorBots.Body do
+ 
+   use GenServer, restart: :temporary
+ 
+-  alias BezgelorBots.{AbilityResult, CastResult, ChatRules, Config, Intents, View}
++  alias BezgelorBots.{AbilityResult, CastResult, ChatRules, Config, Intents, Regroup, View}
+   alias BezgelorProtocol.{ClientMessages, Connection, Opcode, ServerMessages}
+ 
+   require Logger
+@@ -30,6 +30,8 @@ defmodule BezgelorBots.Body do
+   @run_speed 7.0
+   @walk_factor 0.4
+   @ping_ms 10_000
++  # Between two teleports to the leader; designed value.
++  @regroup_ms 30_000
+   @check_ms 2_000
+   # Around a person this near a bot is always awake (designed-values.md, "Bots").
+   @person_range 150.0
+@@ -71,6 +73,8 @@ defmodule BezgelorBots.Body do
+             awaited: %{},
+             cast_id: 0,
+             cast_since: nil,
++            # when it last went to its leader
++            regrouped_at: nil,
+             chat: %ChatRules{},
+             # More than any rate: the first intents need not wait
+             tokens: 1.0e6,
+@@ -326,6 +330,19 @@ defmodule BezgelorBots.Body do
+     end
+   end
+ 
++  # The connection's answer to a regroup. Only one that took place uses up the wait.
++  def handle_info({ref, outcome}, state) when is_reference(ref) do
++    case outcome do
++      :ok ->
++        {:noreply, answered(state, {:regroup, ref}, true, %{})}
++
++      {:error, reason} ->
++        reason = if is_atom(reason), do: to_string(reason), else: "other"
++        state = answered(state, {:regroup, ref}, false, %{reason: reason})
++        {:noreply, %{state | regrouped_at: nil}}
++    end
++  end
++
+   def handle_info(_message, state), do: {:noreply, state}
+ 
+   # What the manager and the pages know of a bot in the world.
+@@ -529,6 +546,20 @@ defmodule BezgelorBots.Body do
+     state |> stopped("stop") |> result(id, true, %{state: "sent"})
+   end
+ 
++  # In the connection, as every teleport; the body goes on meanwhile.
++  defp carry_out(state, id, message, :regroup) do
++    case (state.regrouped_at || now() - @regroup_ms) + @regroup_ms - now() do
++      wait when wait > 0 ->
++        refused(state, id, message, :cooldown, %{retry_ms: wait})
++
++      _ ->
++        ref = make_ref()
++        send(state.conn, {:run, self(), ref, &Regroup.run/1})
++        done(message, "sent")
++        await(%{state | regrouped_at: now()}, {:regroup, ref}, id)
++    end
++  end
++
+   defp carry_out(state, id, message, {:face, yaw}) do
+     done(message, "sent")
+     state = put_in(state.view.yaw, yaw)
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+index 88a8958..fd40ba7 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+@@ -35,6 +35,7 @@ defmodule BezgelorBots.Intents do
+           | :stop
+           | {:face, float()}
+           | {:chat, atom(), term()}
++          | :regroup
+           | {:refuse, atom(), map()}
+ 
+   @doc """
+@@ -287,6 +288,17 @@ defmodule BezgelorBots.Intents do
+         group_invite_response(view.invite, i["accept"] != false)
+       )
+ 
++  # To the leader, wherever that is. The server decides (BezgelorBots.Regroup); these it need not be asked.
++  defp intent("regroup", %{group: nil}, _i, _), do: refuse(:no_group)
++
++  defp intent("regroup", view, _i, _) do
++    cond do
++      view.group.leader == view.character_id -> refuse(:leader_is_bot)
++      view.casting != nil -> refuse(:casting)
++      true -> :regroup
++    end
++  end
++
+   # Only other bots: a bot does not ask people into its group.
+   defp intent("invite", view, %{"name" => name}, _)
+        when is_binary(name) and byte_size(name) < 100 do
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/regroup.ex b/apps/bezgelor_bots/lib/bezgelor_bots/regroup.ex
+new file mode 100644
+index 0000000..36dfd1e
+--- /dev/null
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/regroup.ex
+@@ -0,0 +1,104 @@
++defmodule BezgelorBots.Regroup do
++  @moduledoc """
++  A bot joins its group's leader, wherever that is: the intent `regroup` (docs/design/bot-link.md).
++
++  Only a person is joined, only out of combat, and only where the leader is: in an instance the bot goes into the
++  leader's own, or nowhere (`BezgelorWorld.Instances.Directory.resolve/3`, `beside`). The move is the server's
++  teleport (`BezgelorProtocol.Teleport`), with all it checks and all it tells the client.
++  """
++
++  alias BezgelorCore.EntityId
++  alias BezgelorData.Terrain
++  alias BezgelorProtocol.Teleport
++  alias BezgelorWorld.Group.Manager
++  alias BezgelorWorld.WorldManager
++  alias BezgelorWorld.Zone.Instance
++
++  # Metres; designed values.
++  @beside 2.0
++  @max_step 1.0
++
++  @doc """
++  Run in the bot's connection (its message `{:run, from, ref, fun}`): the outcome, the packets to send and the state.
++  """
++  @spec run(map()) :: {:ok | {:error, atom()}, [{atom(), binary()}], map()}
++  def run(%{session_data: session} = state) do
++    with {:ok, bot} <- here(session[:zone_key], session[:entity_guid], :not_in_world),
++         :ok <- if(bot.in_combat?, do: {:error, :in_combat}, else: :ok),
++         {:ok, leader, group} <- leader(session[:character_id]),
++         {:ok, zone_key, at} <- whereabouts(leader) do
++      teleport(state, zone_key, at, {leader, group})
++    else
++      {:error, reason} -> {{:error, reason}, [], state}
++    end
++  end
++
++  defp leader(character_id) do
++    group = Manager.group_id(character_id)
++
++    case Manager.loot_settings(group) do
++      %{leader: leader} -> {:ok, leader, group}
++      nil -> {:error, :no_group}
++    end
++  end
++
++  defp whereabouts(leader) do
++    case WorldManager.get_session_by_character(leader) do
++      nil ->
++        {:error, :leader_offline}
++
++      %{bot: true} ->
++        {:error, :leader_is_bot}
++
++      # A session's zone is its world; until it has entered one, or while it loads the next, it is nowhere.
++      %{zone_id: world, instance_id: instance} when is_integer(world) ->
++        key = {world, instance || 1}
++
++        with {:ok, %{position: {_, _, _} = at}} <-
++               here(key, EntityId.player(leader), :leader_loading),
++             do: {:ok, key, at}
++
++      _ ->
++        {:error, :leader_loading}
++    end
++  end
++
++  # A player as its zone instance knows it.
++  defp here(nil, _guid, missing), do: {:error, missing}
++
++  defp here(zone_key, guid, missing) do
++    case Instance.trade_probe(zone_key, [guid]) do
++      %{^guid => player} -> {:ok, player}
++      _ -> {:error, missing}
++    end
++  catch
++    :exit, _ -> {:error, missing}
++  end
++
++  defp teleport(state, {world, instance}, at, beside) do
++    location = %{
++      world_id: world,
++      position: beside(world, at),
++      instance: %{instance_id: instance, beside: beside},
++      source: :regroup
++    }
++
++    case Teleport.teleport_to(state, location) do
++      {:ok, packets, state} -> {:ok, packets, state}
++      {:error, reason, packets, state} -> {{:error, reason}, packets, state}
++    end
++  end
++
++  # Two metres to a side where the ground is level with the leader; else (indoors, on a ledge) where the leader is,
++  # the one place known to be good.
++  defp beside(world, {x, y, z} = at) do
++    Enum.find_value([{1, 0}, {-1, 0}, {0, 1}, {0, -1}], at, fn {dx, dz} ->
++      {x, z} = {x + dx * @beside, z + dz * @beside}
++
++      case Terrain.height_at(world, x, z) do
++        ground when is_number(ground) and abs(ground - y) <= @max_step -> {x, ground / 1, z}
++        _ -> nil
++      end
++    end)
++  end
++end
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index 9511aa3..d32cfec 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -4,14 +4,17 @@ defmodule BezgelorBots.BotLinkTest do
+ 
+   alias BezgelorBots.Body
+   alias BezgelorDb.{Authorization, BotTokens, Bots}
+-  alias BezgelorProtocol.ClientMessages
++  alias BezgelorProtocol.{ClientMessages, TcpListener}
+   alias BezgelorWorld.Handler.SocialHandler
+   alias BezgelorWorld.Social.Presence
++  alias BezgelorWorld.TestClient
+ 
+   require Ecto.Query
+ 
+   @moduletag timeout: 180_000
+ 
++  # Hostile creatures of the Northern Wilds, near Commander Durek
++  @yetis [11945, 11948, 51126]
+   @warrior %{class: "warrior", faction: "exile", race: "human", path: "soldier"}
+ 
+   setup :start_link_server
+@@ -348,6 +351,110 @@ defmodule BezgelorBots.BotLinkTest do
+       assert state["abilities"] == %{"0" => b, "1" => a}
+     end
+ 
++    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    test "a bot goes to the person who leads it: into their own tutorial, an instance, the open world",
++         %{port: port} do
++      {program, _} = sign_in(port, person().token)
++      {program, [%{"character" => name}]} = create(program, [@warrior])
++      {program, [bot]} = attach(program, [name])
++      id = character_id(bot)
++      {program, _} = see(program, bot, &match?(["world", 426, _], &1))
++      {{426, 1}, _} = whereabouts(id)
++      regroup = %{intent: "regroup"}
++      {program, result} = ask(program, bot, regroup)
++      assert %{"ok" => false, "reason" => "no_group"} = result
++
++      # The person woke in the tutorial, in an instance of their own.
++      {client, leader} = play(world_id: 3460, world_zone_id: 0)
++      {{3460, tutorial}, _} = whereabouts(leader.id)
++      assert tutorial > 1
++
++      invite = ClientMessages.group_invite(name)
++      client = TestClient.send_packet(client, :client_group_invite, invite)
++      {program, _} = see(program, bot, &match?(["invited", _], &1))
++      {program, _} = ask(program, bot, %{intent: "accept_invite"})
++      {program, _} = see(program, bot, &match?(["group", %{}], &1))
++
++      follow = fn program, world ->
++        {program, result} = ask(program, bot, regroup)
++        assert %{"ok" => true} = result
++        {program, _} = see(program, bot, &match?(["world", ^world, _], &1))
++        {place, at} = whereabouts(id)
++        {leader_place, leader_at} = whereabouts(leader.id)
++        assert place == leader_place
++        assert away(at, leader_at) <= 2.1
++        guid = BezgelorCore.EntityId.player(leader.id)
++        Program.tell(program, %{op: "state", bot: bot, ref: world})
++        {program, %{"state" => state}} = Program.hear(program, "state", &(&1["ref"] == world))
++        assert Enum.any?(state["units"], &(&1["guid"] == guid))
++        {program, place}
++      end
++
++      {program, {3460, ^tutorial}} = follow.(program, 3460)
++
++      # Not again at once
++      {program, result} = ask(program, bot, regroup)
++      assert %{"ok" => false, "reason" => "cooldown", "retry_ms" => wait} = result
++      assert wait in 1..30_000
++
++      rested = fn -> :sys.replace_state(Body.whereis(id), &%{&1 | regrouped_at: nil}) end
++      rested.()
++
++      # An expedition: the group's instance, which the leader entered first
++      :ok = BezgelorWorld.Instances.Admin.teleport_into(leader.id, 3404)
++      {client, _} = TestClient.expect(client, :server_change_world)
++      {program, result} = ask(program, bot, regroup)
++      assert %{"ok" => false, "reason" => "leader_loading"} = result
++      client = loaded(client)
++      {program, {3404, _}} = follow.(program, 3404)
++
++      # And out again
++      rested.()
++      out = %{world_id: 426, location_x: 4150.8, location_y: -724.1, location_z: -5382.8}
++      {:ok, _} = BezgelorWorld.Portal.teleport_character(leader.id, out)
++      {client, _} = TestClient.expect(client, :server_change_world)
++      client = loaded(client)
++      {program, {426, 1}} = follow.(program, 426)
++
++      # Within the open world it is in
++      rested.()
++      {:ok, _} = BezgelorWorld.Portal.teleport_character(leader.id, %{out | location_x: 4100.0})
++      wait_until(fn -> match?({_, [4100.0, _, _]}, whereabouts(leader.id)) end)
++      {program, %{"ok" => true}} = ask(program, bot, regroup)
++      wait_until(fn -> away(elem(whereabouts(id), 1), elem(whereabouts(leader.id), 1)) <= 2.1 end)
++
++      rested.()
++      TestClient.close(client)
++      wait_until(fn -> BezgelorWorld.WorldManager.get_session_by_character(leader.id) == nil end)
++      {program, result} = ask(program, bot, regroup)
++      assert %{"ok" => false, "reason" => "leader_offline"} = result
++
++      # Nor out of a fight, whoever leads
++      guid = BezgelorCore.EntityId.player(id)
++      {_, at} = whereabouts(id)
++
++      foe =
++        BezgelorWorld.CreatureManager.get_creatures_in_range(426, List.to_tuple(at), 90.0)
++        |> Enum.find(&(&1.entity.creature_id in @yetis and &1.entity.health > 0))
++
++      BezgelorWorld.Zone.Instance.creature_enter_combat({426, 1}, foe.entity.guid, guid)
++      {program, _} = see(program, bot, &(&1 == ["combat", guid, true]))
++      {_, result} = ask(program, bot, regroup)
++      assert %{"ok" => false, "reason" => "in_combat"} = result
++    end
++
++    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    test "a bot does not teleport to a bot", %{port: port} do
++      {program, leader, mate} = party(port)
++
++      for bot <- [leader, mate], reduce: program do
++        program ->
++          {program, result} = ask(program, bot, %{intent: "regroup"})
++          assert %{"ok" => false, "reason" => "leader_is_bot"} = result
++          program
++      end
++    end
++
+     @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
+     test "a bot takes a quest that its leader shares, and may decline it", %{port: port} do
+       {program, leader, mate} = party(port)
+@@ -607,6 +714,58 @@ defmodule BezgelorBots.BotLinkTest do
+     {program, Enum.find(message["ev"], fun)}
+   end
+ 
++  # A person in the game over the wire, as the real client is, at this place.
++  defp play(place) do
++    {:ok, _} =
++      TcpListener.start_link(
++        port: 0,
++        handler: BezgelorProtocol.Connection,
++        handler_opts: [connection_type: :world],
++        name: :bots_person_listener
++      )
++
++    on_exit(fn -> TcpListener.stop(:bots_person_listener) end)
++    %{account: account} = person(nil)
++    key = :crypto.strong_rand_bytes(16)
++    {:ok, account} = BezgelorDb.Accounts.update_session_key(account, Base.encode16(key))
++    character = character!(account, 10)
++
++    {1, _} =
++      BezgelorDb.Repo.update_all(
++        Ecto.Query.from(c in BezgelorDb.Schema.Character, where: c.id == ^character.id),
++        set: place
++      )
++
++    client =
++      TcpListener.get_port(:bots_person_listener)
++      |> TestClient.connect()
++      |> TestClient.hello_realm(account.id, key, account.email)
++      |> TestClient.send_packet(:client_character_list, <<>>)
++
++    {client, _} = TestClient.expect(client, :server_character_list)
++    client = TestClient.send_packet(client, :client_character_select, <<character.id::little-64>>)
++    {client, _} = TestClient.expect(client, :server_player_create)
++    {loaded(client), character}
++  end
++
++  defp loaded(client) do
++    client =
++      TestClient.send_packet(client, :client_entered_world, ClientMessages.entered_world(0))
++
++    {client, _} = TestClient.expect(client, :server_player_entered_world, 60_000)
++    TestClient.clear(client)
++  end
++
++  # Where the zone instances have a character: its `{world, instance}` and its place.
++  defp whereabouts(character_id) do
++    %{zone_id: world, instance_id: instance} =
++      BezgelorWorld.WorldManager.get_session_by_character(character_id)
++
++    guid = BezgelorCore.EntityId.player(character_id)
++    {:ok, entity} = BezgelorWorld.Zone.Instance.get_entity({world, instance}, guid)
++    {{world, instance}, Tuple.to_list(entity.position)}
++  end
++
+   # Where the creature is now, as long as it walks about.
+   defp go_to(program, bot, guid) do
+     Program.tell(program, %{op: "state", bot: bot})
+diff --git a/apps/bezgelor_bots/test/intents_test.exs b/apps/bezgelor_bots/test/intents_test.exs
+index f68c0fe..a9c8772 100644
+--- a/apps/bezgelor_bots/test/intents_test.exs
++++ b/apps/bezgelor_bots/test/intents_test.exs
+@@ -229,6 +229,15 @@ defmodule BezgelorBots.IntentsTest do
+     assert {:refuse, :not_shared, _} = share.(%{"quest" => 4848})
+   end
+ 
++  test "a bot regroups with a leader other than itself, and not during a cast" do
++    group = %{id: 8, leader: 33, members: %{}}
++    regroup = %{"intent" => "regroup"}
++    assert ask(view(%{}, group: group), regroup) == :regroup
++    assert {:refuse, :no_group, _} = ask(view(%{}), regroup)
++    assert {:refuse, :leader_is_bot, _} = ask(view(%{}, group: %{group | leader: 11}), regroup)
++    assert {:refuse, :casting, _} = ask(view(%{}, group: group, casting: 5), regroup)
++  end
++
+   test "a bot asks only bots into its group" do
+     assert {:refuse, :not_a_bot, _} =
+              ask(view(%{}), %{"intent" => "invite", "name" => "Some Person"})
+@@ -251,7 +260,8 @@ defmodule BezgelorBots.IntentsTest do
+ 
+     names =
+       ~w(move_to stop face target cast attack set_abilities resurrect interact activate accept_quest accept_share turn_in abandon loot buy
+-      sell equip use_item say whisper emote accept_invite invite leave_group nonsense)
++      sell equip use_item say whisper emote accept_invite invite leave_group regroup
++      nonsense)
+ 
+     fields =
+       ~w(pos yaw target slot quest reward index count at text channel to emote name accept as run interrupt
+@@ -281,7 +291,7 @@ defmodule BezgelorBots.IntentsTest do
+ 
+       result = ask(full, Map.merge(intent, %{"intent" => name, field => value}))
+ 
+-      assert result == :stop or elem(result, 0) in [:send, :move, :face, :chat, :refuse],
++      assert result in [:stop, :regroup] or elem(result, 0) in [:send, :move, :face, :chat, :refuse],
+              inspect({name, field, value})
+     end
+ 
+diff --git a/apps/bezgelor_world/lib/bezgelor_world/instances.ex b/apps/bezgelor_world/lib/bezgelor_world/instances.ex
+index fa0ccde..de7ee24 100644
+--- a/apps/bezgelor_world/lib/bezgelor_world/instances.ex
++++ b/apps/bezgelor_world/lib/bezgelor_world/instances.ex
+@@ -132,7 +132,8 @@ defmodule BezgelorWorld.Instances do
+   @doc """
+   The zone instance a teleport to `location` goes to (in the connection
+   process). `location` may carry `:instance` options: `difficulty`,
+-  `prime_level`, `rally`, `instance_id` (a GM's choice), `bypass_limit`,
++  `prime_level`, `rally`, `instance_id` (a GM's choice), `beside` (with it: the group's leader
++  is in that instance, `Directory.resolve/3`), `bypass_limit`,
+   `fresh` (a new instance even when the owner has one of the world running, or
+   is in it: a tester starting over), `defeated` (the encounters a new instance
+   starts without), and `position: :entrance` for the instance's start. Returns the location with
+@@ -196,6 +197,8 @@ defmodule BezgelorWorld.Instances do
+       saved: saved(cid, world_id, difficulty)
+     }
+ 
++    req = if opts[:beside], do: Map.put(req, :beside, opts.beside), else: req
++
+     # A residence's instance is keyed by the residence (BezgelorWorld.Housing).
+     req = BezgelorWorld.Housing.instance_request(req, opts)
+ 
+diff --git a/apps/bezgelor_world/lib/bezgelor_world/instances/directory.ex b/apps/bezgelor_world/lib/bezgelor_world/instances/directory.ex
+index b89ca0d..1f9eef4 100644
+--- a/apps/bezgelor_world/lib/bezgelor_world/instances/directory.ex
++++ b/apps/bezgelor_world/lib/bezgelor_world/instances/directory.ex
+@@ -63,6 +63,9 @@ defmodule BezgelorWorld.Instances.Directory do
+           removals: %{non_neg_integer() => %{key: key(), deadline: integer()}}
+         }
+ 
++  # The players of a group.
++  @group 5
++
+   @doc "An empty directory whose instance numbers start above `max_saved_id`."
+   @spec new(non_neg_integer()) :: t()
+   def new(max_saved_id \\ 0), do: %__MODULE__{next_id: max(max_saved_id + 1, 2)}
+@@ -81,9 +84,35 @@ defmodule BezgelorWorld.Instances.Directory do
+ 
+   Returns `{:ok, key, :joined | :created, dir}` (the player is reserved a
+   place) or `{:error, reason}` with `reason` one of `:instance_not_found`,
+-  `:different_saved_instance`, `:full`, `:limit_exceeded`.
++  `:different_saved_instance`, `:full`, `:limit_exceeded`, `:not_in_group`.
++
++  With `beside: {leader, group_id}` the player joins its group's leader in `instance_id` and
++  nowhere else: only the group's or the leader's own instance, under the limits of any entry.
++  An instance of one player (a tutorial) then takes a group, which it does not by a portal.
+   """
+   @spec resolve(t(), map(), integer()) :: {:ok, key(), :joined | :created, t()} | {:error, atom()}
++  def resolve(dir, %{instance_id: id, beside: {leader, group_id}} = req, now) when is_integer(id) do
++    key = {req.world_id, id}
++    saved = req[:saved]
++
++    case dir.instances[key] do
++      nil ->
++        {:error, :instance_not_found}
++
++      %{owner: owner} when owner not in [{:solo, leader}, {:group, group_id}] ->
++        {:error, :not_in_group}
++
++      _instance when is_map(saved) and saved.instance_id != id ->
++        {:error, :different_saved_instance}
++
++      %{max_players: 1} ->
++        join(dir, key, req.character_id, now, @group)
++
++      instance ->
++        join(dir, key, req.character_id, now, instance.max_players)
++    end
++  end
++
+   def resolve(dir, %{instance_id: id} = req, now) when is_integer(id) do
+     key = {req.world_id, id}
+ 
+@@ -132,11 +161,14 @@ defmodule BezgelorWorld.Instances.Directory do
+     end
+   end
+ 
+-  defp join(dir, key, character_id, now) do
++  defp join(dir, key, character_id, now),
++    do: join(dir, key, character_id, now, dir.instances[key].max_players)
++
++  defp join(dir, key, character_id, now, max_players) do
+     instance = dir.instances[key]
+     inside = Map.merge(instance.occupants, instance.reserved)
+ 
+-    if map_size(inside) >= instance.max_players and not Map.has_key?(inside, character_id),
++    if map_size(inside) >= max_players and not Map.has_key?(inside, character_id),
+       do: {:error, :full},
+       else: {:ok, key, :joined, reserve(dir, key, character_id, now)}
+   end
+diff --git a/apps/bezgelor_world/test/instances/directory_test.exs b/apps/bezgelor_world/test/instances/directory_test.exs
+index 116a44d..b18b572 100644
+--- a/apps/bezgelor_world/test/instances/directory_test.exs
++++ b/apps/bezgelor_world/test/instances/directory_test.exs
+@@ -125,6 +125,34 @@ defmodule BezgelorWorld.Instances.DirectoryTest do
+     end
+   end
+ 
++  describe "joining the group's leader" do
++    test "in the group's instance or the leader's own, and only that one" do
++      {k, dir} = enter(Directory.new(), req(1))
++      {_, id} = k
++      join = fn dir, more -> Directory.resolve(dir, req(2, Map.merge(%{instance_id: id, beside: {1, 9}}, more)), 0) end
++
++      assert {:ok, ^k, :joined, _} = join.(dir, %{})
++      assert {:error, :not_in_group} = join.(dir, %{beside: {3, 9}})
++      assert {:error, :instance_not_found} = join.(dir, %{instance_id: id + 1})
++      assert {:error, :different_saved_instance} = join.(dir, %{saved: %{instance_id: id + 1, encounters: []}})
++
++      {k, dir} = enter(Directory.new(), req(3, %{group_id: 9}))
++      assert {:ok, ^k, :joined, _} = join.(dir, %{instance_id: elem(k, 1)})
++    end
++
++    test "a full instance is full; one of a single player takes a group" do
++      into = fn dir, {_, id}, cid -> Directory.resolve(dir, req(cid, %{instance_id: id, beside: {1, 9}}), 0) end
++
++      {k, dir} = enter(Directory.new(), req(1, %{max_players: 2}))
++      {:ok, ^k, :joined, dir} = into.(dir, k, 2)
++      assert {:error, :full} = into.(dir, k, 3)
++
++      {k, dir} = enter(Directory.new(), req(1, %{max_players: 1}))
++      dir = Enum.reduce(2..5, dir, fn cid, dir -> dir |> into.(k, cid) |> elem(3) end)
++      assert {:error, :full} = into.(dir, k, 6)
++    end
++  end
++
+   describe "occupancy and unloading" do
+     test "an instance unloads only after being empty long enough" do
+       dir = Directory.new()
+diff --git a/docs/design/bot-link.md b/docs/design/bot-link.md
+index 4051e21..c185fd3 100644
+--- a/docs/design/bot-link.md
++++ b/docs/design/bot-link.md
+@@ -149,6 +149,7 @@ Ten wrong tokens in a minute from one address: the address waits a minute.
+ | `accept_invite` | `accept` (false: decline) | |
+ | `invite` | `name` | Another bot only |
+ | `leave_group` | | |
++| `regroup` | | Teleport to the leader of the group, a person, wherever that is: a couple of metres beside, in the same instance. Out of combat, once in 30 s. `ok` once the move began; `world` follows, or within an open world the bot is in, `pos` of itself. The group's or the leader's own instance is entered as far as it has room and the bot is not saved to another; a tutorial takes a group this way |
+ 
+ `"ok":true` with `"state":"sent"` means the request went to the server as a player's click does; what came of it is in
+ the percepts.
+@@ -164,6 +165,9 @@ Refused: `"ok":false` and a `reason`.
+ | `set_refused` | The server refused the bar, which stays as it was; `why`: `in_combat`, `slot_locked` (the level), `unknown_ability`, `duplicate`, `tier_locked` (the level or the points), `no_amp_power`, `amp_locked`, `unknown_amp`, `not_allowed`, `dead`, `other`; `code` is the game's own number |
+ | `replaced` | A later press took this one's place while both waited for the global cooldown |
+ | `no_answer` | The server said nothing within 3 s, as for a press while an ability charges |
++| `cooldown` | The bot has regrouped: again after `retry_ms` |
++| `leader_offline`, `leader_loading`, `leader_is_bot`, `in_combat` | `regroup`: the leader is not in the game, or between worlds (ask again), or a bot (or the bot itself); or the bot fights |
++| `full`, `not_in_group`, `different_saved_instance`, `instance_not_found`, `event_closed`, `pending`, `on_taxi` | `regroup`: the server lets the bot not in where the leader is (`not_in_group`: an instance that is neither the group's nor the leader's, as a match or a house), or not away from where it is |
+ | `starts_quest` | `use_item` on an item that starts a quest (`quest`): accept it with `accept_quest` and the item's `at` |
+ | `not_a_quest_item` | `accept_quest` with an `at` whose item starts no quest |
+ | `casting`, `loading`, `dead`, `not_dead`, `not_in_view`, `too_far`, `empty_slot`, `no_vendor`, `no_such_item`, `no_such_quest`, `quest_not_achieved`, `not_shared`, `no_invitation`, `no_group`, `not_a_bot`, `not_spoken_to`, `channel_off`, `invalid`, `unknown_intent` | |
+diff --git a/docs/design/designed-values.md b/docs/design/designed-values.md
+index 4610856..35d1aa9 100644
+--- a/docs/design/designed-values.md
++++ b/docs/design/designed-values.md
+@@ -21845,6 +21845,12 @@ Player bots ([bot-link.md](bot-link.md)). All of these are our choice, to tune o
+   `ForceWhenInRadius`. Where: `BezgelorBots.Config`, `BezgelorBots.Body`. Status: designed, to tune under load.
+ - **No bot wakes in a zone whose p95 tick is over 60% of the 125 ms alert threshold; over 80% those without people are
+   parked.** Two marks, so that bots do not wake and park in turn. Where: `BezgelorBots.Manager.tiers/3`. Status: designed.
++- **A bot may teleport to its leader, a person, once in 30 s, out of combat: 2 m beside it where the ground is level
++  within 1 m, else to the leader's own place.** Bots have no pathfinding and no way between worlds, and a leader should
++  not have to fetch them. It joins only the instance the leader is in, under the limits of any entry, but **an instance of
++  one player (the tutorials, a Wurm Tunnel) takes a group of 5 this way**: a person who starts there with bots would
++  otherwise play it without them. People still enter those alone. Where: `BezgelorBots.Regroup`, `BezgelorBots.Body`,
++  `BezgelorWorld.Instances.Directory.resolve/3`. Status: designed.
+ - **Limits: 600 bots in the world, 5 online and 20 owned per person, 2 logins a second.** Where: `BezgelorBots.Config`.
+   Status: designed.
+ - **Without its program a bot stands for 60 s, then logs out.** Long enough to restart a program. Status: designed.
+-- 
+2.43.0
+

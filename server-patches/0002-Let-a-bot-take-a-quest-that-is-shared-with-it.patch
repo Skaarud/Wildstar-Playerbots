@@ -1,0 +1,347 @@
+From f8e4763d1570a4e99d98b50c59f01a3f1e08b084 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 23 Dec 2026 22:14:24 +0100
+Subject: [PATCH 2/3] Let a bot take a quest that is shared with it
+
+The server offers a shared quest to everybody in the group, but a bot was not told. The percept quest_shared
+names the quest and who shares it, and the intent accept_share takes or declines it.
+---
+ .../lib/bezgelor_bots/intents.ex              | 16 ++++-
+ apps/bezgelor_bots/lib/bezgelor_bots/view.ex  | 11 +++-
+ apps/bezgelor_bots/test/bot_link_test.exs     | 58 +++++++++++++++++++
+ apps/bezgelor_bots/test/intents_test.exs      | 26 ++++++++-
+ apps/bezgelor_bots/test/view_test.exs         | 39 +++++++++++++
+ .../lib/bezgelor_protocol/client_messages.ex  |  4 ++
+ .../lib/bezgelor_protocol/server_messages.ex  |  7 ++-
+ docs/design/bot-link.md                       |  4 +-
+ 8 files changed, 159 insertions(+), 6 deletions(-)
+ create mode 100644 apps/bezgelor_bots/test/view_test.exs
+
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+index 2f7853f..88a8958 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/intents.ex
+@@ -177,6 +177,20 @@ defmodule BezgelorBots.Intents do
+   defp intent("accept_quest", _view, %{"quest" => id}, _) when id in 1..32_767,
+     do: {:send, [client_quest_accept: quest_accept(id)], await: {:quest, id}}
+ 
++  # A quest a member of the group shares. It needs no quest giver, but the server checks the rest as for any other.
++  defp intent("accept_share", view, %{"quest" => id} = i, _) when id in 1..32_767 do
++    cond do
++      not Map.has_key?(view.shared, id) ->
++        refuse(:not_shared)
++
++      i["accept"] == false ->
++        send_one(:client_quest_share_result, quest_share_result(id, false))
++
++      true ->
++        {:send, [client_quest_share_result: quest_share_result(id, true)], await: {:quest, id}}
++    end
++  end
++
+   defp intent("turn_in", view, %{"quest" => id} = i, _) when id in 1..32_767 do
+     case {view.quests[id], i["reward"] || 0} do
+       {nil, _} ->
+@@ -291,7 +305,7 @@ defmodule BezgelorBots.Intents do
+     do: send_one(:client_group_leave, group_leave(view.group.id))
+ 
+   defp intent(name, _view, _i, _)
+-       when name in ~w(move_to face target cast attack set_abilities interact activate accept_quest turn_in
++       when name in ~w(move_to face target cast attack set_abilities interact activate accept_quest accept_share turn_in
+                                                   abandon buy sell equip use_item say whisper emote invite),
+        do: refuse(:invalid, %{field: "arguments"})
+ 
+diff --git a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+index b494d92..8337a26 100644
+--- a/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
++++ b/apps/bezgelor_bots/lib/bezgelor_bots/view.ex
+@@ -49,6 +49,8 @@ defmodule BezgelorBots.View do
+             units: %{},
+             quests: %{},
+             completed: MapSet.new(),
++            # quests somebody offers to share => the unit that does
++            shared: %{},
+             items: %{},
+             money: %{},
+             # action bar slot => Spell4Base
+@@ -90,7 +92,9 @@ defmodule BezgelorBots.View do
+          units: %{},
+          loot: %{},
+          vendor: nil,
+-         casting: nil
++         casting: nil,
++         # An offer stands in the world it was made in.
++         shared: %{}
+      }, []}
+   end
+ 
+@@ -266,6 +270,7 @@ defmodule BezgelorBots.View do
+   def apply(view, :server_quest_state_change, m) do
+     state = quest_state(m.state)
+     quest = Map.get(view.quests, m.quest_id, %{objectives: %{}})
++    view = %{view | shared: Map.delete(view.shared, m.quest_id)}
+ 
+     view =
+       case m.state do
+@@ -292,6 +297,10 @@ defmodule BezgelorBots.View do
+     {view, [["objective", m.quest_id, m.index, m.progress]]}
+   end
+ 
++  def apply(view, :server_quest_shared, m),
++    do:
++      {put_in(view.shared[m.quest_id], m.sharer_id), [["quest_shared", m.quest_id, m.sharer_id]]}
++
+   # -- things ------------------------------------------------------------------------------------------------
+ 
+   def apply(view, :server_loot_notify, m) do
+diff --git a/apps/bezgelor_bots/test/bot_link_test.exs b/apps/bezgelor_bots/test/bot_link_test.exs
+index b617a1d..9511aa3 100644
+--- a/apps/bezgelor_bots/test/bot_link_test.exs
++++ b/apps/bezgelor_bots/test/bot_link_test.exs
+@@ -8,6 +8,8 @@ defmodule BezgelorBots.BotLinkTest do
+   alias BezgelorWorld.Handler.SocialHandler
+   alias BezgelorWorld.Social.Presence
+ 
++  require Ecto.Query
++
+   @moduletag timeout: 180_000
+ 
+   @warrior %{class: "warrior", faction: "exile", race: "human", path: "soldier"}
+@@ -346,6 +348,34 @@ defmodule BezgelorBots.BotLinkTest do
+       assert state["abilities"] == %{"0" => b, "1" => a}
+     end
+ 
++    @tag bots: [limits: %{logins_per_s: 20, intents_per_s: 100}]
++    test "a bot takes a quest that its leader shares, and may decline it", %{port: port} do
++      {program, leader, mate} = party(port)
++      # Reporting for Duty, from Commander Durek, who stands near
++      # The first quest of a run builds the lookup tables: its answer may be late.
++      {program, _} = ask(program, leader, %{intent: "accept_quest", quest: 3480})
++      {program, _} = see(program, leader, &(&1 == ["quest", 3480, "accepted"]))
++      from = BezgelorCore.EntityId.player(character_id(leader))
++      {program, result} = ask(program, mate, %{intent: "accept_share", quest: 3480})
++      assert %{"ok" => false, "reason" => "not_shared"} = result
++
++      share = fn program ->
++        BezgelorWorld.Zone.Instance.quest_share({426, 1}, from, 3480)
++        {program, _} = see(program, mate, &(&1 == ["quest_shared", 3480, from]))
++        program
++      end
++
++      declined = %{intent: "accept_share", quest: 3480, accept: false}
++      {program, %{"state" => "sent"}} = program |> share.() |> ask(mate, declined)
++      # Declined before it is offered again
++      zone = BezgelorWorld.ProcessLookup.whereis(BezgelorWorld.ZoneRegistry, {426, 1})
++      wait_until(fn -> Map.get(:sys.get_state(zone), :quest_shares) == %{} end)
++
++      program = share.(program)
++      Program.tell(program, %{op: "do", bot: mate, intent: "accept_share", quest: 3480})
++      {_, _} = see(program, mate, &(&1 == ["quest", 3480, "accepted"]))
++    end
++
+     test "a whisper its program does not answer gets the server's: this is a bot", %{port: port} do
+       owner = person()
+       {program, _} = sign_in(port, owner.token)
+@@ -549,6 +579,34 @@ defmodule BezgelorBots.BotLinkTest do
+     end
+   end
+ 
++  # Two bots of one program beside Commander Durek in the Northern Wilds, the first the leader of the second.
++  defp party(port) do
++    {program, _} = sign_in(port, person().token)
++    {program, made} = create(program, [@warrior, @warrior])
++    names = Enum.map(made, & &1["character"])
++    at = [location_x: 4150.8, location_y: -724.1, location_z: -5382.8]
++    query = Ecto.Query.from(c in BezgelorDb.Schema.Character, where: c.name in ^names)
++    {2, _} = BezgelorDb.Repo.update_all(query, set: at)
++
++    {program, bots} = attach(program, names)
++    [leader, mate] = Enum.map(names, fn name -> Enum.find(bots, &(name_of(&1) == name)) end)
++
++    {program, _} = ask(program, leader, %{intent: "invite", name: name_of(mate)})
++    {program, _} = see(program, mate, &match?(["invited", _], &1))
++    {program, _} = ask(program, mate, %{intent: "accept_invite"})
++    {program, _} = see(program, mate, &match?(["group", %{}], &1))
++    {program, leader, mate}
++  end
++
++  defp name_of(bot), do: BezgelorDb.Repo.get!(BezgelorDb.Schema.Character, character_id(bot)).name
++
++  defp see(program, bot, fun) do
++    {program, message} =
++      Program.hear(program, "see", &(&1["bot"] == bot and Enum.any?(&1["ev"], fun)))
++
++    {program, Enum.find(message["ev"], fun)}
++  end
++
+   # Where the creature is now, as long as it walks about.
+   defp go_to(program, bot, guid) do
+     Program.tell(program, %{op: "state", bot: bot})
+diff --git a/apps/bezgelor_bots/test/intents_test.exs b/apps/bezgelor_bots/test/intents_test.exs
+index 4d6546c..f68c0fe 100644
+--- a/apps/bezgelor_bots/test/intents_test.exs
++++ b/apps/bezgelor_bots/test/intents_test.exs
+@@ -208,6 +208,27 @@ defmodule BezgelorBots.IntentsTest do
+     end
+   end
+ 
++  test "a shared quest is accepted or declined by its number, and only one that was offered" do
++    offered = view(%{}, shared: %{4847 => @person})
++
++    share = fn more ->
++      ask(offered, Map.merge(%{"intent" => "accept_share", "quest" => 4847}, more))
++    end
++
++    yes = BezgelorProtocol.ClientMessages.quest_share_result(4847, true)
++    no = BezgelorProtocol.ClientMessages.quest_share_result(4847, false)
++
++    # What the server's own reader makes of them
++    alias BezgelorProtocol.Packets.World.ClientGroup
++    read = &ClientGroup.read(:client_quest_share_result, &1)
++    assert read.(yes) == {:ok, %{quest_id: 4847, accept: true}}
++    assert read.(no) == {:ok, %{quest_id: 4847, accept: false}}
++
++    assert {:send, [client_quest_share_result: ^yes], await: {:quest, 4847}} = share.(%{})
++    assert {:send, [client_quest_share_result: ^no], []} = share.(%{"accept" => false})
++    assert {:refuse, :not_shared, _} = share.(%{"quest" => 4848})
++  end
++
+   test "a bot asks only bots into its group" do
+     assert {:refuse, :not_a_bot, _} =
+              ask(view(%{}), %{"intent" => "invite", "name" => "Some Person"})
+@@ -229,7 +250,7 @@ defmodule BezgelorBots.IntentsTest do
+     ]
+ 
+     names =
+-      ~w(move_to stop face target cast attack set_abilities resurrect interact activate accept_quest turn_in abandon loot buy
++      ~w(move_to stop face target cast attack set_abilities resurrect interact activate accept_quest accept_share turn_in abandon loot buy
+       sell equip use_item say whisper emote accept_invite invite leave_group nonsense)
+ 
+     fields =
+@@ -241,7 +262,8 @@ defmodule BezgelorBots.IntentsTest do
+         vendor: 5,
+         invite: 6,
+         group: %{id: 1, leader: 1, members: %{}},
+-        quests: %{1 => %{state: 2}}
++        quests: %{1 => %{state: 2}},
++        shared: %{1 => @person}
+       )
+ 
+     for name <- names, value <- junk, field <- fields do
+diff --git a/apps/bezgelor_bots/test/view_test.exs b/apps/bezgelor_bots/test/view_test.exs
+new file mode 100644
+index 0000000..3e08e82
+--- /dev/null
++++ b/apps/bezgelor_bots/test/view_test.exs
+@@ -0,0 +1,39 @@
++defmodule BezgelorBots.ViewTest do
++  @moduledoc "What a bot's view makes of the server's messages: the percepts, and what it keeps."
++  use ExUnit.Case, async: true
++
++  alias BezgelorBots.View
++  alias BezgelorProtocol.{Opcode, PacketWriter, ServerMessages}
++  alias BezgelorProtocol.Packets.World, as: W
++
++  @bot 1
++
++  defp view(changes \\ []),
++    do: struct(%View{guid: @bot, character_id: 11, class: 1, name: "Bot"}, changes)
++
++  # A message as the server writes it, read and applied as the body does.
++  defp hear(view, %module{} = packet) do
++    {:ok, writer} = module.write(packet, PacketWriter.new())
++    opcode = Opcode.to_integer(module.opcode())
++    message = ServerMessages.decode(opcode, PacketWriter.to_binary(writer))
++    assert is_map(message), "#{inspect(module)}: #{inspect(message)}"
++    View.apply(view, ServerMessages.name(opcode), message)
++  end
++
++  test "a quest somebody shares is an offer until the quest changes or the world does" do
++    offer = %W.ServerQuestShared{sharer_unit_id: 77, quest_id: 4847}
++    {view, percepts} = hear(view(), offer)
++    assert percepts == [["quest_shared", 4847, 77]]
++    assert view.shared == %{4847 => 77}
++
++    {taken, [["quest", 4847, "accepted"]]} =
++      View.apply(view, :server_quest_state_change, %{quest_id: 4847, state: 1})
++
++    assert taken.shared == %{}
++
++    {elsewhere, []} =
++      View.apply(view, :server_change_world, %{world_id: 2, position: {0.0, 0.0, 0.0}, yaw: 0.0})
++
++    assert elsewhere.shared == %{}
++  end
++end
+diff --git a/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex b/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
+index d103d57..883e202 100644
+--- a/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
++++ b/apps/bezgelor_protocol/lib/bezgelor_protocol/client_messages.ex
+@@ -306,6 +306,10 @@ defmodule BezgelorProtocol.ClientMessages do
+   def emote(id, target \\ 0),
+     do: bits([{id, 14}, {0, 32}, {target, 32}, {if(target == 0, do: 0, else: 1), 1}, {0, 1}])
+ 
++  @doc "ClientQuestShareResult: QuestId 15 (the real client sends 0, its latest offer), accept 1."
++  def quest_share_result(quest_id, accept?),
++    do: bits([{quest_id, 15}, {if(accept?, do: 1, else: 0), 1}])
++
+   @doc "ClientQuestAbandon: QuestId 15."
+   def quest_abandon(quest_id), do: bits([{quest_id, 15}])
+ 
+diff --git a/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex b/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
+index 3857df3..8a8698a 100644
+--- a/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
++++ b/apps/bezgelor_protocol/lib/bezgelor_protocol/server_messages.ex
+@@ -17,7 +17,7 @@ defmodule BezgelorProtocol.ServerMessages do
+     server_entity_command server_entity_health_update server_player_health_update server_entity_stat_update_integer
+     server_entity_stat_update_float server_entity_properties_update server_entity_death_state
+     server_unit_entered_combat server_entity_target_unit server_quest_init server_quest_state_change
+-    server_quest_objective_update server_combat_log server_chat server_spell_cast_result server_spell_start
++    server_quest_objective_update server_quest_shared server_combat_log server_chat server_spell_cast_result server_spell_start
+     server_spell_confirm_cast server_spell_finish server_spell_go server_loot_notify server_loot_grant
+     server_spell_effect_result_announce
+     server_dialog_start server_experience_gained server_action_set server_item_add server_item_delete
+@@ -206,6 +206,11 @@ defmodule BezgelorProtocol.ServerMessages do
+     %{quest_id: quest, index: index, progress: progress}
+   end
+ 
++  defp message(:server_quest_shared, r) do
++    {[sharer, quest], _} = B.take(r, [32, 15])
++    %{sharer_id: sharer, quest_id: quest}
++  end
++
+   # -- combat ----------------------------------------------------------------------------------------
+ 
+   defp message(:server_combat_log, r) do
+diff --git a/docs/design/bot-link.md b/docs/design/bot-link.md
+index 239ca41..4051e21 100644
+--- a/docs/design/bot-link.md
++++ b/docs/design/bot-link.md
+@@ -139,6 +139,7 @@ Ten wrong tokens in a minute from one address: the address waits a minute.
+ | `interact` | `target`, `as: "vendor"` | Talk to it, or open its shop |
+ | `activate` | `target` | Use an object, a node, a quest thing |
+ | `accept_quest`, `turn_in`, `abandon` | `quest`, `reward`; for a quest an item starts, `at` (the item's place) | `ok` once the server changed the quest |
++| `accept_share` | `quest`, `accept` (false: decline) | A quest somebody shares with the bot (`quest_shared`); no quest giver is needed. `ok` once the server changed the quest. An offer stands for 5 minutes, in the world it was made in |
+ | `loot` | | Take everything near that is the bot's |
+ | `buy`, `sell`, `equip`, `use_item` | `index` and `count`; `at`; `at` and `slot`; `at` and `target` | |
+ | `resurrect` | | |
+@@ -165,7 +166,7 @@ Refused: `"ok":false` and a `reason`.
+ | `no_answer` | The server said nothing within 3 s, as for a press while an ability charges |
+ | `starts_quest` | `use_item` on an item that starts a quest (`quest`): accept it with `accept_quest` and the item's `at` |
+ | `not_a_quest_item` | `accept_quest` with an `at` whose item starts no quest |
+-| `casting`, `loading`, `dead`, `not_dead`, `not_in_view`, `too_far`, `empty_slot`, `no_vendor`, `no_such_item`, `no_such_quest`, `quest_not_achieved`, `no_invitation`, `no_group`, `not_a_bot`, `not_spoken_to`, `channel_off`, `invalid`, `unknown_intent` | |
++| `casting`, `loading`, `dead`, `not_dead`, `not_in_view`, `too_far`, `empty_slot`, `no_vendor`, `no_such_item`, `no_such_quest`, `quest_not_achieved`, `not_shared`, `no_invitation`, `no_group`, `not_a_bot`, `not_spoken_to`, `channel_off`, `invalid`, `unknown_intent` | |
+ 
+ ## Percepts
+ 
+@@ -182,6 +183,7 @@ in metres, `hp` a share from 0 to 1.
+ | `["cooldown", spell, ms]`, `["abilities", {slot: id}]` | An ability learned later comes as an `item` with an `at` of `[4, ...]` |
+ | `["arrived", id]`, `["stopped", id, why]` | Of the `move_to` with this `id`; `why`: `stop`, `new_move`, `moved`, `dead`, `world_change` |
+ | `["quest", id, state]`, `["objective", quest, index, progress]` | |
++| `["quest_shared", quest, guid]` | This player offers to share a quest: answer with `accept_share` |
+ | `["loot", guid, items]`, `["looted", guid, item]`, `["item", {item, count, at}]`, `["xp", n]` | An item that starts a quest also has `starts_quest`, the quest's id |
+ | `["vendor", guid, items]`, `["dialog", guid]`, `["refused", code]`, `["resurrect", {cost, wait_ms, wake_here_ms}]` | `refused`: the game's error message number |
+ | `["chat", channel, {from, unit, text}]` | `say`, `yell`, `whisper`, `party` |
+-- 
+2.43.0
+

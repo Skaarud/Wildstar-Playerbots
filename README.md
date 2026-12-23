@@ -1,0 +1,86 @@
+# WildStar companion for a local Bezgelor realm
+
+This package builds a private realm on your PC and runs one Warrior companion through Bot Link. It uses the official upstream [Bezgelor source](https://github.com/jrimmer/bezgelor/tree/4213475bd62cd7f371ee4fd0b37da30d01798f56). It contains no client files, extracted game data, accounts or credentials.
+
+## What is in here
+
+| Part | Files | State |
+| --- | --- | --- |
+| Realm setup for Windows + WSL 2 | `*.cmd`, `local.sh`, `windows.sh`, `ubuntu-prereqs.sh`, `toolchain.sh`, `bootstrap.exs`, `realm.exs` | Run end to end on Windows 10 Home; a stock 16042 client logs in |
+| Companion program | `companion.py` (leader, commands), `botlink.py` (upstream Bot Link client, unchanged) | Played live: invite, follow, assist, shared kill experience |
+| Following | `trail.py`, `tactics.py` | Walks the path its leader walked. Unit tested; played briefly |
+| Warrior combat | `warrior.py`, `telegraphs.py` | Rotation, Kick interrupts, walking out of telegraphs. Unit tested; only the basic attacks seen live |
+| Quests | `quests.py`, `questguide.py` | Manual quest commands plus opt-in `autoquest`, `where`, `sync`. Unit tested; not yet played live |
+| Healer | `medic.py` | A Medic brain. Unit tested; not wired into `companion.py`, and it has no heals until the ability bar patch below is on the server |
+| Server patches | `server-patches/*.patch` | Additions to Bezgelor's Bot Link at the pinned commit (ability bar, shared quests, teleport to the leader). Not applied by the setup scripts and not yet run on a live realm |
+
+Run the tests with `python3 -m unittest discover` in this folder (Python 3.10 or newer, standard library only).
+
+Known problem: to a real client the bot moves in small jumps and without a run animation. That is how the server's bot body sends movement, not something the companion program decides.
+
+## Windows 11 or updated Windows 10, x64
+
+1. Extract the full WildStar 16042 client. Check that the folder contains both Client64 and Patch. Keep the four ClientData and ClientDataEN index/archive files together in Patch. Keep the client on a local disk.
+2. Install WSL 2 and Ubuntu 24.04. CPU virtualization (Intel VT-x or AMD-V) must be enabled in the BIOS. The WSL stub that ships with Windows 10 does not know the name Ubuntu-24.04, so install WSL itself first, from an administrator PowerShell window, and restart:
+
+   ```powershell
+   wsl --install --no-distribution
+   ```
+
+   After the restart, install the distribution, open Ubuntu-24.04 and finish creating its Linux username and password. If you already have this distribution, check that it runs as version 2 with `wsl -l -v`.
+
+   ```powershell
+   wsl --install -d Ubuntu-24.04
+   ```
+
+3. Double-click **0-Prepare-Ubuntu.cmd** once. It installs the build tools and PostgreSQL 16 inside Ubuntu (as root, no password asked) and creates the database role. Docker is not needed. If you would rather use [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/), start it with Ubuntu-24.04 enabled under Settings → Resources → WSL integration before the first setup and install the packages listed in ubuntu-prereqs.sh, without postgresql-16, yourself. The first setup remembers which database it used.
+4. Unzip the companion package into a folder on your PC such as C:\BezCompanion. Use a fresh setup if you already run another Bezgelor server. Double-click **1-Setup.cmd** and paste the full path of WildStar or Patch, for example C:\Games\WildStar. The script downloads the pinned server, Erlang and Elixir, starts the database, extracts local client tables and terrain heights, builds the portal, migrates the database and creates a separate Bot User. First setup can take several minutes. No client data is uploaded. A previous working setup and database are reused.
+5. Double-click **2-Server.cmd**. Keep the window open. After the realm starts, give the zones about a minute to load before logging in. Open [local registration](http://127.0.0.1:4000/register). Use a unique game password. Get the verification link in the [local mailbox](http://127.0.0.1:4000/dev/mailbox). Your local account is separate from the public community realm.
+6. Open **Play-WildStar.cmd** in a text editor and check that its `cd /d` line names your Client64 folder (it is set to C:\Program Files\Wildstar\Client64). Double-click it and log in with the local account. It is the upstream Bezgelor launcher pointed at 127.0.0.1: it starts the game the way the client requires (a plain `start WildStar64.exe /auth ...` opens the retired 32-bit launcher instead) and sets back file times in Patch that a download changed. With the client under Program Files, run it once as administrator (right-click, Run as administrator) so it may set those times. Choose the Bezgelor realm and make your character. Choose the level 3 Nexus start to meet the Warrior quickly. Both characters need to be on the same faction, in the same world and close together. A character in the tutorial will need to reach Nexus.
+7. Double-click **3-Companion.cmd**. Enter your character's exact full name, then exile or dominion. Run the in-game command `/invite Firstname Lastname` using the name printed by the companion. Leave the [bot] suffix off. You must be the group leader. Wait for “Grouped and in sight” before walking away.
+
+For later sessions repeat steps 5–7 without registering or creating another character (start Docker Desktop first if the setup used Docker). Type `quit` in the companion window to log it out. Close the game, then use Ctrl+C in the server window, twice if necessary. Stop-Database.cmd is only needed with Docker. Stopping keeps your characters. Avoid deleting Docker volumes or the WSL distribution: the database lives inside it.
+
+## Playing together
+
+Use the companion console, a whisper to the bot, or a party message prefixed by buddy such as `buddy stay`. Party messages are visible to group members. Results and quest IDs appear in the console.
+
+| Command | What it does |
+|---|---|
+| assist | Default. Follow and help against enemies fighting the leader. |
+| follow / stay | Follow without attacking, or stop and wait. |
+| nearby | Show visible names, GUIDs and distances. |
+| mark NAME / mark GUID | Choose the closest exact name or a specific visible unit. Useful because selecting something in the game may not send the target to Bot Link. |
+| unmark / attack | Clear the mark or explicitly attack the marked enemy. |
+| talk / activate | Interact with the marked NPC or use the marked object while close. |
+| find TITLE | Search extracted quest titles for a word or phrase. |
+| quest / quest ID | Request the marked giver's single candidate, list alternatives or request a specific quest. |
+| quests / itemquest | Show the bot's own progress or request a quest from an item in its bags. |
+| turnin ID / turnin ID REWARD | Request completion of an achieved quest at its receiver. Without REWARD it takes the first reward choice and prints the IDs of the others; 0 takes none. |
+| autoquest on / off / status | Off by default. While following out of combat, the bot takes the quests of a giver you stand beside for two seconds, hands in finished ones, and talks to or uses its own objectives within 10 m of you. It leaves quests that exclude each other to you. |
+| where | Show the next step of each held quest, its target and its location. |
+| sync | List the quests the bot holds and those that givers in view still offer it, to compare with your own log. |
+| come | Ask the server to bring the companion to you. Needs the teleport patch from `server-patches`; without it the server refuses. |
+| status / loot / revive | Print state, collect eligible nearby loot, or resurrect when dead. |
+
+**Exile example tested in Northern Wilds.** At level 3, walk to Commander Durek together and enter the following one line at a time in the companion console, waiting for the response after each. Your own character accepts the quest separately.
+
+```text
+mark Commander Durek
+talk
+quest 3480
+quests
+assist
+```
+
+Walk up to a quest giver together. Use nearby, mark the giver, talk and issue quest. If there are multiple choices, use quest with the same ID you selected. Fight together in assist mode and check quests. Some interactions and credit are individual. Repeat marks and activations for the companion where needed. Return together, then use turnin with the achieved quest ID. The server validates prerequisites, proximity and rewards.
+
+The bot cannot read your quest log. It uses short straight steps, so slow down on steep terrain, at corners or near obstacles. If the leader disappears it waits. It has no automatic dungeon routing or boss mechanics.
+
+## Troubleshooting
+
+- If WSL cannot find Ubuntu-24.04, check `wsl -l -v` and install the named distribution. Run the launchers from an extracted Windows folder, not the ZIP viewer.
+- If the server cannot bind, check ports 4000, 4002, 4510, 5433, 6600, 23115 and 24000. Keep the development server private. Do not forward these ports. The client must run on the same computer, with WSL localhost forwarding enabled.
+- If a login times out during server startup, give the zones another minute to load and retry. If you disconnect unexpectedly, wait about 60 seconds before restarting the bot. If its 30-day token expires, stop the server and rerun setup to issue a fresh token for the same dedicated account. Keep the existing token private.
+- For a server you already operate, use a Bot User token from Settings → Bot Programs with Bot Link enabled on loopback. Run `python3 companion.py --leader "Name Surname" --faction exile --data /path/to/data` on the server host and enter the token at the prompt. Python 3.10+ suffices. Add --bot "Bot Name" if more than one matching Warrior exists.
+- To run offline tests, use `python3 -m unittest discover` from this folder. The Python Bot Link library is copied from the upstream revision linked above. This package is provided under the GNU AGPL v3, see LICENSE.

@@ -1,0 +1,7 @@
+*.py text eol=lf
+*.sh text eol=lf
+*.exs text eol=lf
+*.md text
+*.cmd text eol=crlf
+*.patch -text
+LICENSE -text
