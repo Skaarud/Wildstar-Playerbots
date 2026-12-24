@@ -7,8 +7,12 @@ from typing import NamedTuple
 
 if __package__:
     from .botlink import Bot, flat_distance
+    from .link import SLOT_LEVELS, Interrupts, resource
+    from .trail import MOVE_RETRY, Follower
 else:
     from botlink import Bot, flat_distance
+    from link import SLOT_LEVELS, Interrupts, resource
+    from trail import MOVE_RETRY, Follower
 
 # Where to stand. The Warrior follows at 4 m, so this stays behind the melee line.
 FOLLOW_DISTANCE = 8.0
@@ -23,7 +27,6 @@ DAMAGE_RANGE = 13.0
 DAMAGE_OFFSET = 11.0
 DAMAGE_LEASH = 12.0  # never walk farther than this from the leader to deal damage
 MAX_MOVE = 6.0
-MOVE_RETRY = 0.85
 CHASE_LEASH = 22.0
 MAX_HEIGHT_GAP = 3.0
 HEAL_HEIGHT_GAP = 8.0
@@ -74,11 +77,15 @@ SEVERAL = (CRISIS_WAVE, FLASH, MENDING_PROBES, EMISSION)
 SINGLE = (TRIAGE, CRISIS_WAVE, EMISSION, FLASH, MENDING_PROBES)
 TOP_UP = (MENDING_PROBES, EMISSION)
 
-# What to put on a healer's bar first, and the level each action bar slot opens (ActionSlotPrereq).
+# What to put on a healer's bar first.
 BAR = (DISCHARGE, EMISSION, TRIAGE, CRISIS_WAVE, MENDING_PROBES, PARALYTIC_SURGE, FLASH, BARRIER, GAMMA_RAYS)
-SLOT_LEVELS = (1, 1, 1, 4, 5, 7, 9, 10)
 
 Intent = tuple[str, dict]
+
+
+def resource_or(bot: Bot, name: str) -> float:
+    points = resource(bot, name)
+    return math.inf if points is None else points
 
 
 def desired_bar(level: int) -> list[int]:
@@ -118,14 +125,16 @@ def _covers(spell: Spell, origin: list, aim: list, point: list, pad: float = 0.0
     return -pad <= ahead <= b + pad and aside <= a + pad
 
 
-class Medic:
+class Medic(Follower):
     """One healer's decisions, with the shape of tactics.Tactics.
 
     Call step() once per tick, send its intents in order, and pass every answer
     to result(): refusals are the only sign that Actuators, Focus or charges ran out.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, interrupts: Interrupts | None = None) -> None:
+        super().__init__()
+        self.interrupts = interrupts or Interrupts()
         self.world: int | None = None
         self.leader_id: int | None = None
         self.engaged: dict[int, float] = {}
@@ -135,7 +144,7 @@ class Medic:
         self.destination: list | None = None
         self.move_retry = 0.0
         self.busy_until = -math.inf
-        self.builders = 2  # Actuators start full
+        self.builders = 2  # a guess, unless the server tells: Actuators start full
         self.pressed: Spell | None = None
         self.blocked: dict[int, float] = {}  # Spell4Base -> when to try it again
         self.short: list[tuple[int, int, float]] = []  # (Actuators, Focus) that were too much, until when
@@ -143,8 +152,14 @@ class Medic:
     def step(self, bot: Bot, leader: dict | None, mode: str, now: float) -> list[Intent]:
         """Decide which movement, healing and combat intents to issue this tick."""
         if bot.dead or self.world != bot.world or any(event[0] == "world" for event in bot.events):
-            self.__init__()
+            trail, guid, moved = self.trail, self.trail_guid, self.world != bot.world
+            self.__init__(self.interrupts)
             self.world = bot.world
+            if bot.dead and not moved:
+                self.trail, self.trail_guid = trail, guid
+        if (told := resource(bot, "class")) is not None:
+            self.builders = told
+        self._track(bot, leader, now)
         if bot.dead:
             return []
 
@@ -172,7 +187,11 @@ class Medic:
                 return [("target", {"target": None})]
 
         if not leader or mode not in ("follow", "assist", "attack") or bot.tier == "parked":
-            self._stop(intents)
+            if not leader and mode in ("follow", "assist") and self._grouped(bot) and bot.tier != "parked":
+                if now >= self.busy_until:
+                    self._follow(bot, 0.0, now, intents)  # to where they were last seen
+            else:
+                self._stop(intents)
             return intents
         if now < self.busy_until:
             return intents  # moving would break the cast
@@ -184,11 +203,12 @@ class Medic:
             self._cast_heal(bot, party, heal, now, intents)
             return intents
         if anchor and flat_distance(bot.pos, anchor["pos"]) > HEAL_LEASH:
-            self._follow(bot, anchor, now, intents)
+            self._keep_up(bot, anchor, now, intents)
             return intents
         caster = self._interruptible(bot, now) if fighting else None
         if caster is not None:
-            self._press(bot, PARALYTIC_SURGE, now, intents, face={"target": caster}, target=caster)
+            if self._press(bot, PARALYTIC_SURGE, now, intents, face={"target": caster}, target=caster):
+                self.interrupts.claim(bot, bot.units[caster], now)
             return intents
         if heal and lowest < SINGLE_BELOW:
             self._cast_heal(bot, party, heal, now, intents)
@@ -205,7 +225,7 @@ class Medic:
         if stray:
             self._move(bot, stray["pos"], RESCUE_OFFSET, now, intents)
         elif not (foe and self._assault(bot, anchor, foe, now, intents)):
-            self._follow(bot, anchor, now, intents)
+            self._keep_up(bot, anchor, now, intents)
         return intents
 
     def result(self, intent: str, result, now: float) -> None:
@@ -307,7 +327,7 @@ class Medic:
             unit = bot.units.get(guid)
             if (_live_creature(unit) and self._is_engaged(bot, unit, now) and self._same_floor(bot, unit)
                     and flat_distance(bot.pos, unit["pos"]) <= DAMAGE_RANGE
-                    and self._clear(bot, PARALYTIC_SURGE, unit, now)):
+                    and self.interrupts.worth(bot, unit, now) and self._clear(bot, PARALYTIC_SURGE, unit, now)):
                 return guid
         return None
 
@@ -403,6 +423,8 @@ class Medic:
     # -- pressing and moving ---------------------------------------------------------------------------------
 
     def _ready(self, bot: Bot, spell: Spell, now: float) -> bool:
+        if spell.actuators > resource_or(bot, "class") or spell.focus > resource_or(bot, "focus"):
+            return False
         return (spell.base in bot.abilities.values()
                 and max(bot.cooldowns.get(spell.base, -math.inf), bot.cooldowns.get(spell.spell4, -math.inf),
                         self.blocked.get(spell.base, -math.inf)) <= now
@@ -428,17 +450,20 @@ class Medic:
         gap = abs(bot.pos[1] - unit["pos"][1])
         return gap <= max(MAX_HEIGHT_GAP, flat_distance(bot.pos, unit["pos"]) * 0.5)
 
-    def _follow(self, bot: Bot, leader: dict | None, now: float, intents: list[Intent]) -> None:
-        if leader and flat_distance(bot.pos, leader["pos"]) > FOLLOW_DISTANCE and self._same_floor(bot, leader):
-            self._move(bot, leader["pos"], FOLLOW_OFFSET, now, intents)
-        else:
-            self._stop(intents)
+    def _beside(self, bot: Bot, leader: dict) -> bool:
+        return flat_distance(bot.pos, leader["pos"]) <= FOLLOW_DISTANCE and self._same_floor(bot, leader)
+
+    def _keep_up(self, bot: Bot, leader: dict | None, now: float, intents: list[Intent]) -> None:
+        if leader and not self._beside(bot, leader):
+            self._follow(bot, FOLLOW_OFFSET, now, intents)
+        elif not (leader and self.trailing) or flat_distance(bot.pos, leader["pos"]) <= FOLLOW_OFFSET + 0.5:
+            self._stop(intents)  # else let the last hop end
 
     def _move(self, bot: Bot, pos: list, within: float, now: float, intents: list[Intent]) -> None:
-        """Every walk goes through here: one short straight hop towards pos."""
+        """One short straight hop towards pos: every walk but the leader's trail."""
         if now < self.move_retry:
             return
-        self.destination = self._toward(bot, pos, within)
+        self.destination, self.trailing = self._toward(bot, pos, within), False
         intents.append(("move_to", {"pos": self.destination}))
         self.move_retry = now + MOVE_RETRY
 
@@ -452,4 +477,4 @@ class Medic:
         if self.destination is not None:
             intents.append(("stop", {}))
             self.destination = None
-        self.move_retry = 0.0
+        self.trailing, self.move_retry = False, 0.0

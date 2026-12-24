@@ -7,8 +7,10 @@ from typing import NamedTuple
 
 if __package__:
     from .botlink import Bot, flat_distance
+    from .link import Interrupts, open_slots, resource
 else:
     from botlink import Bot, flat_distance
+    from link import Interrupts, open_slots, resource
 
 COST = 250  # kinetic energy for Rampage and Whirlwind
 IDLE_RESET = 10.0
@@ -50,7 +52,19 @@ ABILITIES = {
     ATOMIC_SURGE: Ability(32351, 0.3, 20, 12, 180),
     SAVAGE_STRIKE: Ability(57248, 1.3, 9, 9, 50, 200),
 }
+LEVELS = {RELENTLESS_STRIKES: 1, RAMPAGE: 1, KICK: 1, LEAP: 4, WHIRLWIND: 5, MENACING_STRIKE: 6, ATOMIC_SURGE: 6,
+          SAVAGE_STRIKE: 9}  # SpellLevel
+# What to put on the bar first. The last ones fill slots the rotation has nothing better for.
+BARS = {
+    "dps": (RELENTLESS_STRIKES, RAMPAGE, KICK, WHIRLWIND, SAVAGE_STRIKE, MENACING_STRIKE, ATOMIC_SURGE, LEAP),
+    "tank": (RELENTLESS_STRIKES, RAMPAGE, KICK, ATOMIC_SURGE, MENACING_STRIKE, WHIRLWIND, SAVAGE_STRIKE, LEAP),
+}
 Intent = tuple[str, dict]
+
+
+def desired_bar(level: int, role: str = "dps") -> list[int]:
+    """The Spell4Base ids for slots 0, 1, ... of a Warrior's bar at this level."""
+    return [base for base in BARS[role] if LEVELS[base] <= level][:open_slots(level)]
 
 
 def _live(unit: dict | None) -> bool:
@@ -82,9 +96,10 @@ class Warrior:
     telegraphs.Telegraphs (or anything with casting(guid, now) and active(now)).
     """
 
-    def __init__(self, role: str = "dps", leap: bool = False) -> None:
+    def __init__(self, role: str = "dps", leap: bool = False, interrupts: Interrupts | None = None) -> None:
         self.role, self.leap = role, leap
-        self.energy = 0  # a guess: Bot Link does not show kinetic energy
+        self.interrupts = interrupts or Interrupts()
+        self.energy = 0  # a guess, unless the server tells the kinetic energy
         self.cast_at = 0.0
         self.pressed_at = -math.inf
         self.rampage_left = 0
@@ -102,6 +117,8 @@ class Warrior:
             return kick
         if now - self.pressed_at > IDLE_RESET:
             self.energy = 0
+        if (told := resource(bot, "class")) is not None:
+            self.energy = told
         if self.rampage_left and now >= self.rampage_until:
             self.rampage_left = 0
             self.again[RAMPAGE] = now + 1.0  # the window closed: its cooldown percept is due
@@ -142,9 +159,11 @@ class Warrior:
             return []
         ours = {bot.guid, leader_id} - {None}
         found = [u for u in bot.units.values() if _live(u) and (u["guid"] == guid or u.get("target") in ours)
-                 and flat_distance(bot.pos, u["pos"]) <= KICK_REACH and casts.casting(u["guid"], now)]
+                 and flat_distance(bot.pos, u["pos"]) <= KICK_REACH and casts.casting(u["guid"], now)
+                 and self.interrupts.worth(bot, u, now)]
         for unit in sorted(found, key=lambda u: u["guid"] != guid):
             if clear_to_hit(bot, unit, engaged, ABILITIES[KICK].reach, ABILITIES[KICK].half):
+                self.interrupts.claim(bot, unit, now)
                 return self._press(bot, KICK, unit["guid"], now)
         return []
 
@@ -182,6 +201,7 @@ class Warrior:
         if why == "no_resource":
             self.energy = self.rampage_left = 0
             self.cast_at = now
+            self.again[base] = now + 0.5  # the percept with the true energy may still be on its way
         elif why in ("cooldown", "no_charges"):
             if base == RAMPAGE:
                 self.rampage_left = 0

@@ -2,14 +2,16 @@ import unittest
 
 if __package__:
     from .botlink import Bot
+    from .link import LinkBot, open_slots
     from .telegraphs import Shape, Tables, Telegraphs, Timing
-    from .warrior import (ATOMIC_SURGE, KICK, LEAP, MENACING_STRIKE, RAMPAGE, RELENTLESS_STRIKES,
-                          SAVAGE_STRIKE, WHIRLWIND, Warrior, clear_to_hit)
+    from .warrior import (ATOMIC_SURGE, KICK, LEAP, LEVELS, MENACING_STRIKE, RAMPAGE, RELENTLESS_STRIKES,
+                          SAVAGE_STRIKE, WHIRLWIND, Warrior, clear_to_hit, desired_bar)
 else:
     from botlink import Bot
+    from link import LinkBot, open_slots
     from telegraphs import Shape, Tables, Telegraphs, Timing
-    from warrior import (ATOMIC_SURGE, KICK, LEAP, MENACING_STRIKE, RAMPAGE, RELENTLESS_STRIKES,
-                         SAVAGE_STRIKE, WHIRLWIND, Warrior, clear_to_hit)
+    from warrior import (ATOMIC_SURGE, KICK, LEAP, LEVELS, MENACING_STRIKE, RAMPAGE, RELENTLESS_STRIKES,
+                         SAVAGE_STRIKE, WHIRLWIND, Warrior, clear_to_hit, desired_bar)
 
 SLOTS = {4: RELENTLESS_STRIKES, 2: RAMPAGE, 0: KICK}
 SLOW, INSTANT = 50, 51
@@ -192,6 +194,39 @@ class WarriorTest(unittest.TestCase):
         self.creature(dead=True)
         self.assertIsNone(self.tick(3.))
         self.assertEqual(self.warrior.step(self.bot, 99, 9.), [])
+
+
+    def test_known_energy_replaces_the_estimate(self):
+        self.bot = LinkBot("b-1", "Companion [bot]", guid=1, abilities=dict(SLOTS), resources={"class": (250., 1000.)})
+        self.creature()
+        self.assertEqual(self.tick(), RAMPAGE)
+        self.setUp()
+        self.bot = LinkBot("b-1", "Companion [bot]", guid=1, abilities=dict(SLOTS), resources={"class": (0., 1000.)})
+        self.creature()
+        self.assertEqual([self.tick(t * .9) for t in range(4)], [RELENTLESS_STRIKES] * 4)
+        self.bot.apply([["resource", "class", 720., 1000.]])
+        self.assertEqual(self.tick(4., ok=False, reason="cast_refused", why="no_resource"), RAMPAGE)
+        self.assertEqual(self.tick(4.1), RELENTLESS_STRIKES)  # does not hammer at a refusal
+        self.assertEqual(self.tick(5.), RAMPAGE)
+
+    def test_kick_is_not_wasted_on_interrupt_armor(self):
+        for armor, pressed in ((-1, RELENTLESS_STRIKES), (2, RELENTLESS_STRIKES), (1, KICK), (0, KICK)):
+            self.setUp()
+            self.bot.units[3]["interrupt_armor"] = armor
+            self.enemy_casts()
+            self.assertEqual(self.tick(), pressed)
+
+    def test_desired_bar_fits_level_and_slots(self):
+        self.assertEqual(desired_bar(3), [RELENTLESS_STRIKES, RAMPAGE, KICK])
+        self.assertIn(WHIRLWIND, desired_bar(5))
+        self.assertNotIn(ATOMIC_SURGE, desired_bar(6))
+        self.assertIn(ATOMIC_SURGE, desired_bar(6, "tank"))
+        for role in ("dps", "tank"):
+            self.assertEqual(set(desired_bar(50, role)), set(LEVELS))
+            for level in range(1, 51):
+                bar = desired_bar(level, role)
+                self.assertLessEqual(len(bar), open_slots(level))
+                self.assertTrue(all(LEVELS[base] <= level for base in bar))
 
 
 if __name__ == "__main__":

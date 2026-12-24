@@ -24,10 +24,9 @@ case "$1" in
     exec bash local.sh setup "$patch"
     ;;
   bot)
-    read -r -p 'Your exact first and last character name: ' leader
-    [[ -n $leader ]] || exit 1
+    read -r -p 'Press Enter to let whoever invites the companion lead it, or type exact character names (commas between): ' leader
     read -r -p 'Your faction (exile or dominion): ' faction
-    exec bash local.sh bot --leader "$leader" --faction "${faction,,}"
+    exec bash local.sh bot --leader "${leader:-anyone}" --faction "${faction,,}" "${@:2}"
     ;;
   server|stop-db) exec bash local.sh "$1";;
   *) exit 1;;

@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 
 if __package__:
-    from .botlink import flat_distance
+    from .botlink import Bot, flat_distance
 else:
-    from botlink import flat_distance
+    from botlink import Bot, flat_distance
 
 SPACING = 1.5  # metres between breadcrumbs
 MAX_POINTS = 600  # about 900 m; the oldest go first
@@ -25,6 +25,8 @@ JUMP = 15.0  # a leader who moves further than this plus JUMP_SPEED did not walk
 JUMP_SPEED = 20.0
 HEIGHT_SLACK = 1.5  # hops and terrain snapping change height without leaving the trail
 ARRIVED = 0.5
+MOVE_AHEAD = 2.5  # plan the next hop this close to a waypoint: a tick's walk is about 2 m
+MOVE_RETRY = 0.85
 PERSIST = 2.0  # seconds a problem must last before it is worth a line
 REPEAT = 15.0  # seconds before the same line may be said again
 
@@ -210,3 +212,66 @@ class Trail:
                 return _lerp(pos, point, limit / distance)
             best = point
         return list(best)
+
+
+class Follower:
+    """Walking a leader's trail, for a brain with `world`, `destination`, `move_retry`, `_beside` and `_stop`."""
+
+    def __init__(self) -> None:
+        self.trail = Trail()
+        self.trail_guid: int | None = None
+        self.trailing = False  # whether the latest move_to follows the trail
+
+    def arrived(self) -> None:
+        """The bot was put beside its leader: the way there, and any walk begun before, are done with."""
+        self.trail.reset()
+        self.destination, self.trailing, self.move_retry = None, False, 0.0
+
+    def take_notice(self) -> str | None:
+        """Why the companion cannot follow, once per problem. The caller prints it."""
+        return self.trail.take_notice()
+
+    def may_trail(self, bot: Bot) -> bool:
+        """Whether the latest move follows the trail of a leader the bot is still grouped with, in view or not."""
+        return self.trailing and self.world == bot.world and self._grouped(bot)
+
+    def _grouped(self, bot: Bot) -> bool:
+        """Whether the group is still led by the player whose trail this is."""
+        group = bot.group or {}
+        return any(m["name"] == self.trail.leader and m["character"] == group.get("leader")
+                   for m in group.get("members", []))
+
+    def _track(self, bot: Bot, leader: dict | None, now: float) -> None:
+        """Record where the leader walked, in every mode, from each position since the last tick."""
+        if leader:
+            self.trail.track(leader.get("name") or leader["guid"])
+            self.trail_guid = leader["guid"]
+        elif not self._grouped(bot):
+            self.trail.track(None)
+            self.trail_guid = None
+        seen = []
+        for event in bot.events:
+            if event[0] == "world":
+                seen.clear()  # what came before it was in the old world
+            elif event[0] == "pos" and event[1] == self.trail_guid:
+                seen.append(event[2])
+        for pos in seen:
+            self.trail.observe(pos, now)
+        if leader and leader.get("pos"):
+            self.trail.observe(leader["pos"], now)
+            if self._beside(bot, leader):
+                self.trail.settle()
+
+    def _follow(self, bot: Bot, short: float, now: float, intents: list) -> None:
+        """Walk the leader's trail, one waypoint per intent."""
+        waypoint = self.trail.plan(bot.pos, now, short)
+        if waypoint is None:
+            self._stop(intents)
+            return
+        if self.destination is not None and now < self.move_retry and (
+                flat_distance(bot.pos, self.destination) > MOVE_AHEAD
+                or flat_distance(waypoint, self.destination) < 0.3):
+            return
+        self.destination, self.trailing = waypoint, True
+        intents.append(("move_to", {"pos": waypoint}))
+        self.move_retry = now + MOVE_RETRY

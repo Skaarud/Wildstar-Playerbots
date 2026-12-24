@@ -3,10 +3,12 @@ import unittest
 
 if __package__:
     from .botlink import Bot, Result
+    from .link import LinkBot
     from .medic import (ACTUATORS_SHORT, BARRIER, CRISIS_WAVE, DISCHARGE, EMISSION, FLASH, FOCUS_SHORT, GAMMA_RAYS,
                         MENDING_PROBES, PARALYTIC_SURGE, TRIAGE, Medic, _covers, desired_bar)
 else:
     from botlink import Bot, Result
+    from link import LinkBot
     from medic import (ACTUATORS_SHORT, BARRIER, CRISIS_WAVE, DISCHARGE, EMISSION, FLASH, FOCUS_SHORT, GAMMA_RAYS,
                        MENDING_PROBES, PARALYTIC_SURGE, TRIAGE, Medic, _covers, desired_bar)
 
@@ -147,6 +149,23 @@ class MedicTest(unittest.TestCase):
         self.assertEqual(self.tick(0.6), self.cast(CRISIS_WAVE, face=2))
         self.assertEqual(self.tick(5.2), self.cast(TRIAGE, face=2))
 
+    def test_known_focus_and_actuators_are_not_guessed(self):
+        old = self.bot
+        self.bot = LinkBot("b-1", "Healer [bot]", guid=1, world=123, level=10, group=old.group, abilities=old.abilities)
+        self.leader["hp"] = 0.6
+        self.bot.resources = {"class": (0.67, 4.0), "focus": (50.0, 1000.0)}
+        self.assertEqual(self.tick(), self.cast(TRIAGE, face=2))
+        self.bot.apply([["resource", "focus", 20.0, 1000.0], ["resource", "class", 4.0, 4.0]])
+        self.assertEqual(self.tick(2.), self.cast(EMISSION, face=2))
+        self.bot.apply([["resource", "focus", 5.0, 1000.0]])
+        self.assertEqual(self.tick(4.), [])
+        self.bar(DISCHARGE, GAMMA_RAYS)
+        self.leader["hp"] = 1.0
+        self.creature(target=2)
+        self.assertEqual(self.tick(6.), self.cast(GAMMA_RAYS, face=9, target=9))
+        self.bot.apply([["resource", "class", 1.67, 4.0]])
+        self.assertEqual(self.tick(8.), self.cast(DISCHARGE, face=9, target=9))
+
     # -- fighting
 
     def test_no_damage_or_interrupt_in_follow_mode(self):
@@ -199,6 +218,13 @@ class MedicTest(unittest.TestCase):
         self.bot.cooldowns[PARALYTIC_SURGE.spell4] = 25.
         self.assertEqual(self.tick(1.5), self.cast(MENDING_PROBES, face=2))
 
+    def test_no_interrupt_on_an_unstoppable_caster(self):
+        for armor, spell in ((-1, DISCHARGE), (3, DISCHARGE), (1, PARALYTIC_SURGE)):
+            self.setUp()
+            self.creature(target=2, interrupt_armor=armor)
+            self.bot.apply([["cast_start", 9, {"cast": 77}]])
+            self.assertEqual(self.tick(), self.cast(spell, face=9, target=9))
+
     def test_finished_casts_are_not_interrupted_and_urgent_heals_come_first(self):
         self.creature(target=2)
         self.bot.apply([["cast_start", 9, {"cast": 77}], ["cast_end", 77]])
@@ -220,7 +246,10 @@ class MedicTest(unittest.TestCase):
         self.assertEqual(self.tick(), [("move_to", {"pos": [4., 0., 0.]})])
         self.bot.pos = [4., 0., 0.]
         self.assertEqual(self.tick(1.), [])
-        self.assertEqual(self.tick(1.3, visible=False), [])
+        # Out of view it walks on to where the leader was, like the Warrior.
+        self.assertEqual(self.tick(1.3, visible=False), [("move_to", {"pos": [10., 0., 0.]})])
+        self.assertTrue(self.medic.may_trail(self.bot))
+        self.assertEqual(self.tick(1.6, "stay", visible=False), [("stop", {})])
 
     def test_stay_stops_and_does_nothing(self):
         self.leader["pos"] = [20., 0., 0.]

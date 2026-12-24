@@ -7,12 +7,12 @@ import math
 if __package__:
     from .botlink import Bot, flat_distance
     from .telegraphs import Telegraphs
-    from .trail import Trail
+    from .trail import MOVE_RETRY, Follower
     from .warrior import Warrior
 else:
     from botlink import Bot, flat_distance
     from telegraphs import Telegraphs
-    from trail import Trail
+    from trail import MOVE_RETRY, Follower
     from warrior import Warrior
 
 FOLLOW_DISTANCE = 4.0
@@ -20,8 +20,6 @@ FOLLOW_OFFSET = 2.5
 MELEE_DISTANCE = 3.0
 MELEE_OFFSET = 2.4
 MAX_MOVE = 6.0
-MOVE_RETRY = 0.85
-MOVE_AHEAD = 2.5  # plan the next hop this close to a waypoint: a tick's walk is about 2 m
 CHASE_LEASH = 22.0
 MAX_HEIGHT_GAP = 3.0
 ENGAGEMENT_TTL = 8.0
@@ -35,7 +33,7 @@ def _live_creature(unit: dict | None) -> bool:
                 and unit.get("hp", 0) > 0 and not unit.get("dead"))
 
 
-class Tactics:
+class Tactics(Follower):
     """One companion's decisions. The caller sends intents in returned order.
 
     Pass a monotonic timestamp from the clock Bot uses for cooldowns. Consume
@@ -43,6 +41,7 @@ class Tactics:
     """
 
     def __init__(self, tables=None, warrior: Warrior | None = None, telegraphs: Telegraphs | None = None) -> None:
+        super().__init__()
         self.warrior = warrior or Warrior()
         self.telegraphs = telegraphs or Telegraphs(tables)
         self.world: int | None = None
@@ -54,17 +53,11 @@ class Tactics:
         self.move_retry = 0.0
         self.loot_pending = False
         self.last_attack: tuple[int, float] | None = None
-        self.trail = Trail()
-        self.trail_guid: int | None = None
-        self.trailing = False  # whether the latest move_to follows the trail
 
-    def take_notice(self) -> str | None:
-        """Why the companion cannot follow, once per problem. The caller prints it."""
-        return self.trail.take_notice()
-
-    def may_trail(self, bot: Bot) -> bool:
-        """Whether the latest move follows the trail of a leader the bot is still grouped with, in view or not."""
-        return self.trailing and self.world == bot.world and self._grouped(bot)
+    def result(self, intent: str, result, now: float) -> None:
+        """Learn from the answer to an intent of the last step (a botlink.Result)."""
+        if intent in ("cast", "attack"):
+            self.warrior.result(result.ok, result.reason, result["why"], now)
 
     def step(self, bot: Bot, leader: dict | None, mode: str, now: float) -> list[Intent]:
         """Decide which movement, combat and looting intents to issue this tick."""
@@ -167,47 +160,6 @@ class Tactics:
     def _beside(bot: Bot, leader: dict) -> bool:
         return (flat_distance(bot.pos, leader["pos"]) <= FOLLOW_DISTANCE
                 and abs(bot.pos[1] - leader["pos"][1]) <= MAX_HEIGHT_GAP)
-
-    def _grouped(self, bot: Bot) -> bool:
-        """Whether the group is still led by the player whose trail this is."""
-        group = bot.group or {}
-        return any(m["name"] == self.trail.leader and m["character"] == group.get("leader")
-                   for m in group.get("members", []))
-
-    def _track(self, bot: Bot, leader: dict | None, now: float) -> None:
-        """Record where the leader walked, in every mode, from each position since the last tick."""
-        if leader:
-            self.trail.track(leader.get("name") or leader["guid"])
-            self.trail_guid = leader["guid"]
-        elif not self._grouped(bot):
-            self.trail.track(None)
-            self.trail_guid = None
-        seen = []
-        for event in bot.events:
-            if event[0] == "world":
-                seen.clear()  # what came before it was in the old world
-            elif event[0] == "pos" and event[1] == self.trail_guid:
-                seen.append(event[2])
-        for pos in seen:
-            self.trail.observe(pos, now)
-        if leader and leader.get("pos"):
-            self.trail.observe(leader["pos"], now)
-            if self._beside(bot, leader):
-                self.trail.settle()
-
-    def _follow(self, bot: Bot, short: float, now: float, intents: list[Intent]) -> None:
-        """Walk the leader's trail, one waypoint per intent."""
-        waypoint = self.trail.plan(bot.pos, now, short)
-        if waypoint is None:
-            self._stop(intents)
-            return
-        if self.destination is not None and now < self.move_retry and (
-                flat_distance(bot.pos, self.destination) > MOVE_AHEAD
-                or flat_distance(waypoint, self.destination) < 0.3):
-            return
-        self.destination, self.trailing = waypoint, True
-        intents.append(("move_to", {"pos": waypoint}))
-        self.move_retry = now + MOVE_RETRY
 
     def _observe(self, bot: Bot, now: float) -> None:
         for event in bot.events:
